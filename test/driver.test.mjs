@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyLive } from '../src/driver.js';
 import { apply as applyRole } from '../role.js';
+import { MANUAL_COMPACTION_GROUP } from './fixtures/manual-compaction.mjs';
 
 // Synthetic Host contract fixture. These tests are not Desktop/native subagent acceptance.
 async function fixture(t, options = {}) {
@@ -19,7 +20,7 @@ async function fixture(t, options = {}) {
     personaNonce: 'persona-live-648-abc123', timeoutMs: 1000,
     route: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low', maxTokens: 1024 } };
   await writeFile(join(workspace, '.dsh-subagent-live.json'), JSON.stringify({ purpose: 'dsh-subagent-live-one', ownedSessionId: config.ownedSessionId, runTag: config.runTag }), { mode: 0o600 });
-  const commands = new Map(), hooks = new Map(), agents = new Map(), effects = [], calls = [];
+  const commands = new Map(), hooks = new Map(), agents = new Map(), effects = [], calls = [], presets = [];
   let starts = 0, metadata = 0, mounts = 0, providerCalls = 0, disposed = 0, unregisters = 0, interruptions = 0, nativeMounted = false, finish;
   const emit = (name, value) => { for (const f of hooks.get(name) ?? []) f(value); };
   const root = { id: config.ownedSessionId, session: { id: config.ownedSessionId, header: { cwd: workspace } },
@@ -93,19 +94,21 @@ async function fixture(t, options = {}) {
       assert.equal(id, 'child-648');assert.equal(auth.agent, root);interruptions++;
       if (options.throwInterrupt) throw new Error('synthetic interrupt failed');
     } },
-    agentPresets: { async register(def) { assert.equal(def.id, config.presetId);return async () => { unregisters++; }; }, composedPreset: () => config.presetId },
+    agentPresets: { async register(def) { assert.equal(def.id, config.presetId);presets.push(def);return async () => { unregisters++; }; }, composedPreset: () => config.presetId },
     on(name, fn) { if (!hooks.has(name)) hooks.set(name, new Set());hooks.get(name).add(fn);return () => hooks.get(name).delete(fn); },
     commands: { register(def) { commands.set(def.name, def);return () => commands.delete(def.name); } },
     effect(generator) { for (const dispose of generator()) effects.push(dispose); },
   };
   await applyLive(ctx, config, native);
-  return { ctx, root, config, hooks, calls, invoke: (signal = new AbortController().signal) => commands.get('dsh-subagent-live').handler({ agent: root, rawInput: 'run-one', attachments: [], signal }),
+  return { ctx, root, config, hooks, calls, presets, invoke: (signal = new AbortController().signal) => commands.get('dsh-subagent-live').handler({ agent: root, rawInput: 'run-one', attachments: [], signal }),
     dispose: async () => { for (const f of effects.slice().reverse()) await f(); }, release: () => finish(),
     stats: () => ({ starts, metadata, mounts, providerCalls, disposed, unregisters, interruptions, nativeMounted }) };
 }
 
 test('one native-tool submission uses a real role module, captures output/usage and cancels only its settlement notice', async t => {
-  const h = await fixture(t);const r = await h.invoke();assert.equal(r.kind, 'success', r.text);
+  const h = await fixture(t);
+  assert.deepEqual(h.presets.map(preset => preset.plugins.slice(1)), [[MANUAL_COMPACTION_GROUP]]);
+  const r = await h.invoke();assert.equal(r.kind, 'success', r.text);
   const v = JSON.parse(r.text);assert.equal(v.childSessionId, 'child-648');assert.equal(v.modelEvidence.admissions, 1);
   assert.equal(v.roleAudit.forbiddenTool, 'bash');assert.deepEqual(v.cancelledParentNoticeIds, ['notice-648']);
   assert.equal(h.root.inbox.nextTurn.length, 0);assert.equal(h.stats().disposed, 1);

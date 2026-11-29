@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { apply as applyLauncherRole } from '../../launcher-role.js';
 import { nativeEffectOwner } from './native-effect-owner.mjs';
 import { CONTROL } from './control-entry.mjs';
+import { MANUAL_COMPACTION_GROUP } from './manual-compaction.mjs';
 
 export { CONTROL };
 const ROLES = ['implementer', 'reviewer'];
@@ -364,6 +365,8 @@ export async function launcherHost(t, applyLauncher, options = {}) {
       } else if (entry.name === 'dsh-subagent-live-rc2-local/role-control') {
         assert.deepEqual(entry.config, { ownedSessionId: root.id, replacementOwner: 'dsh-native-current-team' });
         ['send_message', 'wait_agent', 'list_agents'].forEach(name => ancestor.add(name));
+      } else if (entry.name === 'cordis:group') {
+        assert.deepEqual(entry, MANUAL_COMPACTION_GROUP);
       } else {
         assert.equal(entry.name, 'dsh-subagent-live-rc2-local/launcher-role');
         await applyLauncherRole({ tools: { ...ctx.tools,

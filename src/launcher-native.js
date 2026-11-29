@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 import { checkedControlEntry, delegationFailure } from './team-driver.js';
 import { validRoleToolList } from './role-tools.js';
 import { REPLACEMENT_OWNER } from './replacement-store.js';
+import { createPresetCompactionEntry } from './preset-compaction.js';
 
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
@@ -146,6 +147,7 @@ export async function registerLauncherPresets(ctx, config, spec, nativeControlEn
           config: { ownedSessionId: owner, roleName: role.role, personaPrompt: role.persona, tools: [...role.tools],
             ...(config.replacementOwner !== undefined ? { replacementOwner: REPLACEMENT_OWNER } : {}),
             ...(role.stby !== undefined ? { standbyOperationId: role.stby } : {}) } },
+        createPresetCompactionEntry(),
       ] });
       if (typeof dispose !== 'function') fail('LAUNCHER_PRESET_REGISTRATION_FAILED');
       disposers.push(dispose);

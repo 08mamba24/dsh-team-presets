@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { observeLauncherMembers, registerLauncherPresets, makeLauncherSpawnCall, parseLauncherSpawnBatch } from '../src/launcher-native.js';
 import { planLauncherMembers } from '../src/launcher-plan.js';
 import { CONTROL } from './fixtures/control-entry.mjs';
+import { MANUAL_COMPACTION_GROUP } from './fixtures/manual-compaction.mjs';
+import { REPLACEMENT_OWNER } from '../src/replacement-store.js';
 
 const ROOT = { id: 'session-launcher-owned' };
 const member = () => ({ name: 'implementer', description: 'Implementation role', prompt: 'Perform the supplied task',
@@ -153,7 +155,7 @@ test('cancellation during a read returns no partial catalog and disposes its pre
   assert.deepEqual(await observation, { complete: false, members: [], reason: 'NATIVE_CATALOG_UNAVAILABLE' }); assert.equal(h.stats.disposals, 1);
 });
 
-test('preset registration supplies native control then generic persona and keeps ownership until explicit disposal', async () => {
+test('preset registration supplies native control, persona and isolated manual compaction until explicit disposal', async () => {
   const definitions = [], disposed = [], first = member(), second = { ...member(), name: 'reviewer', agentPreset: 'dsh-team-reviewer',
     personaPrompt: 'Review independently.', nativeToolAllowlist: ['team_task_get', 'team_task_update', 'wait_agent'] };
   for (const value of [first, second]) Object.defineProperty(value, 'prompt', { get() { assert.fail('registration must not inspect startup prompt'); } });
@@ -165,8 +167,26 @@ test('preset registration supplies native control then generic persona and keeps
     assert.deepEqual(definitions[index].plugins[0], { id: `${value.agentPreset}-native-control`, name: CONTROL.name, config: { interrupt: false } });
     assert.deepEqual(definitions[index].plugins[1], { id: `${value.agentPreset}-persona`, name: 'dsh-subagent-live-rc2-local/launcher-role',
       config: { ownedSessionId: ROOT.id, roleName: value.name, personaPrompt: value.personaPrompt, tools: value.nativeToolAllowlist } });
+    assert.deepEqual(definitions[index].plugins.slice(2), [MANUAL_COMPACTION_GROUP]);
   }
+  assert.notEqual(definitions[0].plugins[2].config[0].config, definitions[1].plugins[2].config[0].config);
   for (const dispose of disposers.reverse()) await dispose(); assert.deepEqual(disposed, ['dsh-team-reviewer', 'dsh-team-implementer']);
+});
+
+test('managed additions and standby replacements register the same isolated manual compaction group', async () => {
+  const definitions = [];
+  const ctx = { agentPresets: { async register(definition) { definitions.push(definition); return () => {}; } } };
+  const addition = { ...member(), name: 'helper', agentPreset: 'dsh-helper' };
+  const standbyOperationId = 'replace-20000000-0000-4000-8000-000000000001';
+  const replacement = { ...member(), name: 'implementer-r1', agentPreset: 'dsh-replacement', standbyOperationId };
+  const config = { ownedSessionId: ROOT.id, replacementOwner: REPLACEMENT_OWNER };
+  for (const value of [addition, replacement]) {
+    await registerLauncherPresets(ctx, config, { members: [value] }, CONTROL);
+  }
+  assert.deepEqual(definitions.map(definition => definition.plugins.slice(2)),
+    [[MANUAL_COMPACTION_GROUP], [MANUAL_COMPACTION_GROUP]]);
+  assert.deepEqual(definitions.map(definition => definition.plugins[1].config.standbyOperationId),
+    [undefined, standbyOperationId]);
 });
 
 test('partial registration failure rolls back only returned native disposers in reverse order even if cleanup rejects', async () => {

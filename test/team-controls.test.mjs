@@ -5,6 +5,7 @@ import { createTeamGate } from '../src/team-gate.js';
 import { apply as applyRole } from '../team-role.js';
 import { applyTeam } from '../src/team-driver.js';
 import { CONTROL_ENTRY } from './fixtures/control-entry.mjs';
+import { MANUAL_COMPACTION_GROUP } from './fixtures/manual-compaction.mjs';
 
 // Native tools.restrict validates ancestor/global definitions, not just a requested allow array.
 // Preset registrations are ancestor layers of a composed child; agent-own registrations are exempt from masking.
@@ -54,6 +55,8 @@ async function startPreset(definition) {
       await applyRole({ systemPrompt: { section() {} }, on(name, callback) {
         assert.equal(name, 'agent/created'); hooks.push(callback);
       } }, entry.config);
+    } else if (entry.name === 'cordis:group') {
+      assert.deepEqual(entry, MANUAL_COMPACTION_GROUP);
     } else throw new Error('the synthetic external profile cannot resolve this preset entry');
   }
   const agent = { session: { header: { origin: 'subagent', parentSession } }, ctx: { tools: scope.tools } };
