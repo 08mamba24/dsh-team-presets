@@ -8,7 +8,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyTeam } from '../src/team-driver.js';
 import { TEAM_ROLE_TOOLS } from '../src/team-config.js';
-import { MANUAL_COMPACTION_GROUP } from './fixtures/manual-compaction.mjs';
 const CONTROL_ENTRY = 'file:///Applications/DeepSeek%20Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-tool-subagent-control/lib/index.js';
 
 // Synthetic native Host, task CAS and event contracts; this does not start Desktop or a provider.
@@ -260,7 +259,7 @@ async function fixture(t, options = {}) {
     effect(generator) { for (const dispose of generator()) effects.push(dispose); },
   };
   await applyTeam(ctx, config, native, { name: CONTROL_ENTRY, config: { interrupt: false } });
-  return { config, root, hooks, tasks, order, presets,
+  return { config, root, hooks, tasks, order,
     invoke: () => commands.get('dsh-team-live').handler({ agent: root, rawInput: 'run-pair', attachments: [], signal: commandController.signal }),
     dispose: async () => { for (const fn of effects.slice().reverse()) await fn(); },
     release: () => { for (const record of childRecords.values()) record.finish('aborted'); releaseMessage(); },
@@ -315,10 +314,7 @@ test('TEAM_DISABLED foreign board drift during enable flush is rejected before t
 });
 
 test('native pair uses child-owned task CAS and peer delivery, then restores only its Team selection', async t => {
-  const h = await fixture(t);
-  assert.deepEqual([...h.presets.values()].map(preset => preset.plugins.slice(2)),
-    [[MANUAL_COMPACTION_GROUP], [MANUAL_COMPACTION_GROUP]]);
-  const result = await h.invoke();
+  const h = await fixture(t); const result = await h.invoke();
   assert.equal(result.kind, 'success', result.text + JSON.stringify(h.stats()));
   const value = JSON.parse(result.text);
   assert.deepEqual(h.order.filter(x => x.startsWith('spawn:')), ['spawn:reviewer', 'spawn:implementer']);

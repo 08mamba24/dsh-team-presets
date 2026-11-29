@@ -7,7 +7,6 @@ import { fail, LiveError } from './config.js';
 import { parseTeamConfig, authorizeTeam, preflightTeam, TEAM_ROLE_TOOLS } from './team-config.js';
 import { createTeamGate } from './team-gate.js';
 import { isHostControlPath } from './host-support.js';
-import { createPresetCompactionEntry } from './preset-compaction.js';
 
 const ROLES = ['implementer', 'reviewer'];
 const TOOL = 'dsh_live_team_spawn';
@@ -178,10 +177,8 @@ export async function applyTeam(ctx, raw, nativeSubagent, nativeControlEntry) {
       name: `Owned native team ${role}`, plugins: [
         { id: `${config.roles[role].presetId}-native-control`, name: controlEntry.name, config: { ...controlEntry.config } },
         { id: `${config.roles[role].presetId}-persona`,
-          name: 'dsh-subagent-live-rc2-local/team-role', config: { ownedSessionId: config.ownedSessionId,
-            runTag: config.runTag, role, personaNonce: config.roles[role].personaNonce } },
-        createPresetCompactionEntry(),
-      ] }));
+        name: 'dsh-subagent-live-rc2-local/team-role', config: { ownedSessionId: config.ownedSessionId,
+          runTag: config.runTag, role, personaNonce: config.roles[role].personaNonce } }] }));
   } catch (error) { for (const dispose of unregister.reverse()) await dispose(); throw error; }
 
   const stopAdmission = (op, reason) => {

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { parseConfig, preflight, authorize, LiveError, fail } from './config.js';
 import { assertOwned } from './owned.js';
 import { createGate } from './gate.js';
-import { createPresetCompactionEntry } from './preset-compaction.js';
 
 const TOOL = 'dsh_live_one_spawn';
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
@@ -21,12 +20,9 @@ export async function applyLive(ctx, raw, nativeSubagent) {
   const gate = createGate(config);
   let active, spent = false, closing = false;
   const unregisterPreset = await ctx.agentPresets.register({ id: config.presetId,
-    name: 'Owned one-child implementer', plugins: [
-      { id: `${config.presetId}-persona`,
-        name: 'dsh-subagent-live-rc2-local/role', config: { ownedSessionId: config.ownedSessionId,
-          runTag: config.runTag, personaNonce: config.personaNonce } },
-      createPresetCompactionEntry(),
-    ] });
+    name: 'Owned one-child implementer', plugins: [{ id: `${config.presetId}-persona`,
+      name: 'dsh-subagent-live-rc2-local/role', config: { ownedSessionId: config.ownedSessionId,
+        runTag: config.runTag, personaNonce: config.personaNonce } }] });
 
   function interrupt(op) {
     if (!op.childId || op.ended) return;
