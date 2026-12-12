@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { apply } from '../launcher-role.js';
+import { bindRc5Fixture } from './fixtures/host-contract.mjs';
 
 const TOOLS = ['team_task_get', 'team_task_update', 'send_message', 'wait_agent', 'write'];
 const example = () => ({ ownedSessionId: 'session-20000000-0000-4000-8000-000000000002',
@@ -30,6 +31,7 @@ function fixture() {
       const dispose = () => { hooks.delete(callback); hookEvents.delete(callback); }; presetDisposers.push(dispose); return dispose;
     },
   };
+  bindRc5Fixture(ctx);
   const makeAgent = ({ id = `session-30000000-0000-4000-8000-${String(++childOrdinal).padStart(12, '0')}`,
     origin = 'subagent', parentSession = example().ownedSessionId, known = TOOLS } = {}) => {
     const restrictions = [], guards = [], childDisposers = [], childHooks = [];

@@ -1,6 +1,7 @@
 import { mountLogicalNativeControl } from './src/team-addressing.js';
 import { nativeRoleControlFromHost } from './src/team-host.js';
 import { REPLACEMENT_OWNER, ROOT_SESSION_ID } from './src/replacement-store.js';
+import { bindHostContext } from './src/host-adapter.js';
 
 export const name = 'dsh-team-role-control';
 export const inject = ['tools', 'subagents', 'agents', 'systemPrompt', 'settings'];
@@ -30,5 +31,6 @@ export async function apply(ctx, raw) {
   const config = parseConfig(raw);
   nativeHost ??= nativeRoleControlFromHost();
   const host = await nativeHost;
+  bindHostContext(ctx, host.adapter);
   await mountLogicalNativeControl(ctx, { fixedRootId: config.ownedSessionId, interrupt: false }, host);
 }

@@ -1,3 +1,4 @@
+import { bindRc5Fixture } from './fixtures/host-contract.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -23,20 +24,38 @@ test('managed root preparation finishes before commands can start member work an
       readTemplate: () => template,
       async prepareRoot(agent) {
         assert.equal(ctx.agents.get(agent.id), agent);
-        assert.equal(ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team')
-          .value.replacementRecords[agent.id].baseBinding !== undefined, true);
-        prepared.push(agent.id);
+        const bound = ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team')
+          .value.replacementRecords[agent.id]?.baseBinding !== undefined;
+        prepared.push({ id: agent.id, bound });
         if (rejectPreparation) throw Object.assign(new Error('ROOT_ADDRESS_INSTALL_FAILED'), { code: 'ROOT_ADDRESS_INSTALL_FAILED' });
       },
     });
   }, { sessionScopedPresets: true, commandName: 'dsh-team' });
   assert.equal(decode(await host.invoke('plan')).kind, 'success');
-  assert.deepEqual(prepared, [host.root.id]);
+  assert.deepEqual(prepared, [{ id: host.root.id, bound: false }, { id: host.root.id, bound: true }]);
   rejectPreparation = true;
   assert.equal(decode(await host.invoke('launch')).value.code, 'ROOT_ADDRESS_INSTALL_FAILED');
-  assert.deepEqual(prepared, [host.root.id, host.root.id]);
+  assert.deepEqual(prepared, [{ id: host.root.id, bound: false },
+    { id: host.root.id, bound: true }, { id: host.root.id, bound: true }]);
   assert.equal(host.counts().providerCalls, 0);
   assert.equal(host.catalog.size, 0);
+});
+
+test('configuration preparation has no durable Team binding, Presets or member work', async t => {
+  let launcher, preparations = 0;
+  const host = await launcherHost(t, async (ctx, config, native, control) => {
+    const template = JSON.parse(await readFile(join(config.workspace, '.dsh-team-template.json'), 'utf8'));
+    launcher = await applyCurrentLauncher(ctx, { mode: 'current-session', template }, native, control,
+      { prepareRoot: async () => { preparations++; } });
+  }, { sessionScopedPresets: true, commandName: 'dsh-team' });
+  await launcher.prepareConfiguration(host.root, new AbortController().signal);
+  assert.equal(preparations, 1);
+  assert.equal(launcher.hasBinding(host.root.id), false);
+  assert.equal(host.ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team')
+    .value.replacementRecords[host.root.id], undefined);
+  assert.equal(host.presets.size, 0); assert.equal(host.catalog.size, 0);
+  assert.equal(host.ctx.agentTeams.isEnabled(host.root), false);
+  assert.equal(host.counts().providerCalls, 0);
 });
 
 test('live template defaults affect unbound roots while existing plans and Presets retain their snapshot', async t => {
@@ -53,6 +72,7 @@ test('live template defaults affect unbound roots while existing plans and Prese
       register(spec) { return ownerOf(spec.plugins[1].config.ownedSessionId).ctx.agentPresets.register(spec); } },
     plugin(module) { return Promise.resolve(module.apply(ctx)); },
   };
+  bindRc5Fixture(ctx);
   const control = await applyCurrentLauncher(ctx, { mode: 'current-session', template: first.template }, { apply() {} }, CONTROL,
     { readTemplate: () => value, prepareRoot: async () => {} });
   const plan = async host => decode(await commands.get('dsh-team').handler({ agent: host.root, rawInput: 'plan', attachments: [], signal: new AbortController().signal }));
@@ -188,6 +208,24 @@ test('an incorrect effective child directory is rejected but an ended idle child
   assert.equal(host.presets.size, 0);
 });
 
+test('current launcher blocks parent-only directory drift at publication before provider execution', async t => {
+  const host = await currentHost(t, { pendingStartup: true, childBeforeToolReturn: true,
+    nativePreflight: async () => { await host.ctx.workingDirectory.set(host.root, '/outside-owned-workspace'); } });
+  const starts = [], ends = [];
+  host.ctx.on('subagent/start', info => starts.push({ ...info,
+    parentCwd: host.ctx.workingDirectory.get(host.root.session),
+    childCwd: host.ctx.workingDirectory.get(host.children.get(info.id).agent.session) }));
+  host.ctx.on('subagent/end', info => ends.push(info));
+  const result = await host.invoke('launch');
+  assert.equal(host.counts().providerCalls, 0);
+  assert.match(result.text, /CHILD_CONFIGURATION_CHANGED/);
+  assert.equal(starts.length, 1); assert.equal(starts[0].childCwd, host.config.workspace);
+  assert.equal(starts[0].parentCwd, '/outside-owned-workspace');
+  assert.equal(ends.length, 1);
+  for (const key of ['id', 'runId', 'parentSessionId']) assert.equal(ends[0][key], starts[0][key]);
+  assert.ok([...host.children.values()].every(child => child.ended && child.agent.status === 'idle'));
+});
+
 test('reload restores retained Presets and prepares live or resumed roots without recreating members', async t => {
   const host = await currentHost(t);
   assert.equal(decode(await host.invoke('launch')).kind, 'success');
@@ -202,6 +240,7 @@ test('reload restores retained Presets and prepares live or resumed roots withou
     plugin(module) { return Promise.resolve(module.apply(ctx)); },
   };
   const prepared = [];
+  bindRc5Fixture(ctx);
   await applyLauncher(ctx, { mode: 'current-session', template: host.template }, { apply() {} }, CONTROL, {
     readRecords: () => ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team').value.replacementRecords,
     prepareRoot: async agent => { prepared.push(agent); },
@@ -234,6 +273,7 @@ test('one command registration plans two registered roots independently', async 
       register(spec) { return ownerOf(spec.plugins[1].config.ownedSessionId).ctx.agentPresets.register(spec); } },
     plugin(module) { return Promise.resolve(module.apply(ctx)); },
   };
+  bindRc5Fixture(ctx);
   await applyLauncher(ctx, { mode: 'current-session', template: first.template }, { apply() {} }, CONTROL,
     { prepareRoot: async () => {} });
   assert.deepEqual([...commands.keys()], ['dsh-team']);

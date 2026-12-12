@@ -1,3 +1,4 @@
+import { bindRc5Fixture } from './fixtures/host-contract.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -16,12 +17,14 @@ async function fixture(t, options = {}) {
     'read', 'write', 'edit', 'glob', 'grep', 'bash', 'skill', 'mcp_example_lookup', 'spawn_agent', 'run_code',
     'plugin_manager', 'workflow', 'ralph', 'subagent_fork']
     .map(name => [name, { name, description: `Registered ${name}` }]));
-  let revision = 3, template = structuredClone(base), approvals = 0, customs = null;
+  let revision = 3, template = structuredClone(base), approvals = 0, customs = null, preparations = 0;
+  let authorizedRoutes = [{ provider: 'codeagent', model: 'build-model' }];
   const controller = new AbortController();
   const root = { id: 'root', session: { id: 'root', header: {} } };
   const ctx = {
     tools: {
-      definitions(scope) { return [...registered.values()].filter(row => scope === undefined || row.name !== options.restrictedTool); },
+      definitions(scope) { return [...registered.values()].filter(row => (scope === undefined || row.name !== options.restrictedTool)
+        && (preparations !== 0 || row.name !== options.hiddenUntilPrepare)); },
       register(tool) { return owner.effect(() => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }); },
     },
     skills: { register(skill) { return owner.effect(() => { skills.set(skill.name, skill); return () => skills.delete(skill.name); }); } },
@@ -37,7 +40,7 @@ async function fixture(t, options = {}) {
         if (options.writeUnconfirmed) throw new Error('readback unavailable');
       },
     },
-    sessionProjections: { stateOf() { return [{ provider: 'codeagent', model: 'build-model' }]; } },
+    sessionProjections: { stateOf() { return authorizedRoutes; } },
     llm: {
       listProviders() { return [{ id: 'codeagent', name: 'Configured provider' }]; },
       async listModels(provider) { assert.equal(provider, 'codeagent'); return [{ id: 'build-model', name: 'Builder' }]; },
@@ -50,19 +53,50 @@ async function fixture(t, options = {}) {
   const launcher = {
     defaultTemplate: () => structuredClone(base),
     assertRoot(agent) { if (agent !== root) throw Object.assign(new Error('root only'), { code: 'WRONG_AGENT' }); },
+    async prepareConfiguration(agent) {
+      assert.equal(agent, root); preparations++;
+      if (options.cancelOnPrepare) controller.abort();
+      if (options.disposeOnPrepare) await owner.dispose();
+    },
     hasBinding: () => options.bound ?? false,
   };
-  await applyTeamConfigurator(ctx, launcher, {
+  await applyTeamConfigurator(bindRc5Fixture(ctx), launcher, {
     defineTool: x => x,
-    async approveEscalation() { approvals++; if (options.denied) throw Object.assign(new Error('denied'), { code: 'APPROVAL_DENIED' }); if (options.concurrent) revision++; if (options.cancelled) controller.abort(); if (options.removeOnApproval) registered.delete(options.removeOnApproval); },
+    async approveEscalation() { approvals++; if (options.denied) throw Object.assign(new Error('denied'), { code: 'APPROVAL_DENIED' }); if (options.concurrent) revision++; if (options.cancelled) controller.abort(); if (options.removeOnApproval) registered.delete(options.removeOnApproval); if (options.revokeOnApproval) authorizedRoutes = []; },
   });
   const configured = tools.get('dsh_team_configure');
   const invoke = async (args, agent = root) => JSON.parse(await configured.execute(args,
     { agent, signal: controller.signal, callId: 'config-call' }));
   t.after(() => owner.dispose());
   return { invoke, tools, skills, metadata, writes, root, dispose: owner.dispose, removeTool: name => registered.delete(name),
-    get template() { return template; }, get customs() { return customs; }, get approvals() { return approvals; } };
+    get template() { return template; }, get customs() { return customs; }, get approvals() { return approvals; },
+    get preparations() { return preparations; } };
 }
+
+test('configuration prepares root declarations before reading the tool catalog without persistence', async t => {
+  const f = await fixture(t, { hiddenUntilPrepare: 'team_task_get' });
+  const listed = await f.invoke({ action: 'tools' });
+  assert.equal(listed.ok, true);
+  assert.ok(listed.tools.some(tool => tool.name === 'team_task_get'));
+  assert.equal(f.preparations, 1);
+  assert.deepEqual(f.writes, []); assert.deepEqual(f.metadata, []); assert.equal(f.approvals, 0);
+});
+
+test('configuration validates the caller and action before preparing its root', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.invoke({ action: 'tools' }, { id: 'other-root' })).code, 'WRONG_AGENT');
+  assert.equal((await f.invoke({ action: 'invalid' })).code, 'INVALID_CONFIGURATION_ACTION');
+  assert.equal(f.preparations, 0);
+  assert.deepEqual(f.writes, []);
+});
+
+test('configuration rechecks cancellation and unload after awaiting root preparation', async t => {
+  const cancelled = await fixture(t, { cancelOnPrepare: true });
+  assert.equal((await cancelled.invoke({ action: 'tools' })).code, 'CONFIGURATION_CANCELLED');
+  const unloaded = await fixture(t, { disposeOnPrepare: true });
+  assert.equal((await unloaded.invoke({ action: 'inspect' })).code, 'UNLOADING');
+  assert.deepEqual(cancelled.writes, []); assert.deepEqual(unloaded.writes, []);
+});
 
 test('registered management and recursive tools are absent from the catalog and cannot be saved for a role', async t => {
   const f = await fixture(t), catalog = await f.invoke({ action: 'tools' });
@@ -91,6 +125,19 @@ test('preview validates selected provider/model/effort without granting authoriz
   assert.deepEqual(f.metadata.map(x => x.reasoningEffort), ['max', 'high']);
   assert.deepEqual(result.currentSessionAuthorization.map(x => x.authorized), [true, false]);
   assert.equal(f.writes.length, 0); assert.equal(f.approvals, 0);
+});
+
+test('apply reports live route revocation during approval without granting the saved defaults authority', async t => {
+  const f = await fixture(t, { revokeOnApproval: true });
+  const preview = await f.invoke({ action: 'preview', expectedRevision: 3, members: changes });
+  assert.deepEqual(preview.currentSessionAuthorization.map(x => x.authorized), [true, false]);
+  const result = await f.invoke({ action: 'apply', expectedRevision: 3,
+    expectedFingerprint: preview.fingerprint, members: changes });
+  assert.equal(result.ok, true);
+  assert.equal(result.persisted, true);
+  assert.deepEqual(result.currentSessionAuthorization.map(x => x.authorized), [false, false]);
+  assert.equal(result.currentSessionNeedsNewRoot, true);
+  assert.equal(f.writes.length, 1);
 });
 
 test('apply persists the previewed template through native settings CAS and preserves tools/tasks', async t => {

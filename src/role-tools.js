@@ -1,6 +1,7 @@
 import { fail } from './config.js';
 import { types } from 'node:util';
 import { isReusableLogicalTeamTaskDelegate } from './team-addressing.js';
+import { hostAdapter } from './host-adapter.js';
 
 export const COLLABORATION_TOOLS = Object.freeze(['team_task_get', 'team_task_update', 'send_message', 'wait_agent']);
 const WORK_TOOLS = Object.freeze(['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'pwsh', 'str_replace_editor', 'skill']);
@@ -41,21 +42,26 @@ function group(name) {
  * can be copied; exact logical Team delegates preserve their owned predicate
  * through the addressing module's registration API. */
 function roleToolDefinitions(ctx, agent) {
-  if (typeof ctx.tools?.definitions !== 'function') fail('TEAM_TOOL_CATALOG_UNAVAILABLE');
-  const visible = new Map(ctx.tools.definitions(agent).map(tool => [tool.name, tool]));
+  const adapter = hostAdapter(ctx);
+  const visible = new Map(adapter.definitions(ctx, agent).map(tool => [tool.name, tool]));
+  // Configuration may precede Team enablement. Only our exact task delegates
+  // carry a declarative view; arbitrary inactive Host tools stay unavailable.
+  for (const tool of adapter.configurableDefinitions(ctx, agent)) {
+    if (!visible.has(tool.name) && isReusableLogicalTeamTaskDelegate(tool)) visible.set(tool.name, tool);
+  }
   // Control Presets contribute these two names after composition. Task tools
-  // and work tools must actually exist in the root-visible registry.
+  // and work tools must exist in the root's scoped registration catalog.
   const result = new Map(PRESET_TOOLS.map(name => [name, PRESET_TOOL]));
-  const shared = new Map(ctx.tools.definitions().map(tool => [tool.name, tool]));
+  const shared = new Map(adapter.definitions(ctx).map(tool => [tool.name, tool]));
   for (const name of PRESET_TOOLS) {
-    if (shared.has(name) && !visible.has(name)) result.delete(name);
+    if ((shared.has(name) || adapter.hasGuardedDefinition(agent, name)) && !visible.has(name)) result.delete(name);
   }
   for (const tool of visible.values()) {
     if (!selectableRoleTool(tool.name)) continue;
     // A local registration's activation callback is not part of ToolDefinition.
     // The public executable lookup only admits unconditional registrations;
     // the addressing module authenticates its own reusable Team delegates.
-    if (shared.get(tool.name) !== tool && ctx.tools.executable?.(tool.name, agent) !== tool
+    if (shared.get(tool.name) !== tool && adapter.unconditional(ctx, tool.name, agent) !== tool
       && !isReusableLogicalTeamTaskDelegate(tool)) continue;
     result.set(tool.name, tool);
   }
@@ -85,11 +91,12 @@ export function captureRoleToolAuthority(ctx, root, lists) {
   assertRoleToolsAvailable(ctx, root, lists);
   const available = roleToolDefinitions(ctx, root);
   const captured = new Map(lists.flat().map(name => [name, available.get(name)]));
-  const shared = new Map(ctx.tools.definitions().map(tool => [tool.name, tool]));
+  const adapter = hostAdapter(ctx);
+  const shared = new Map(adapter.definitions(ctx).map(tool => [tool.name, tool]));
   const local = new Set([...captured].filter(([name, definition]) => !PRESET_TOOLS.includes(name)
     && shared.get(name) !== definition).map(([name]) => name));
   const matches = (current, name, definition) => current.has(name) && current.get(name) === definition
-    && (!local.has(name) || ctx.tools.executable(name, root) === definition
+    && (!local.has(name) || adapter.unconditional(ctx, name, root) === definition
       || isReusableLogicalTeamTaskDelegate(definition));
   return {
     assertAvailable() {
@@ -103,7 +110,8 @@ export function captureRoleToolAuthority(ctx, root, lists) {
       if (!captured.has(exec.name) || !matches(current, exec.name, definition)) return false;
       // These two definitions are supplied locally by each native control Preset.
       if (PRESET_TOOLS.includes(exec.name)) return true;
-      return ctx.tools.definitions(exec.agent, exec.toolSet).some(tool => tool === definition);
+      return adapter.registry ? adapter.selected(ctx, exec) === definition
+        : adapter.definitions(ctx, exec.agent, exec.toolSet).some(tool => tool === definition);
     },
   };
 }

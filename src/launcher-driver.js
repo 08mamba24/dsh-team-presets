@@ -1,3 +1,5 @@
+import { hostAdapter, readAuthorizedRoutes } from './host-adapter.js';
+import { assertWorkingDirectory, childWorkingDirectoryMatches } from './owned.js';
 import { randomUUID } from 'node:crypto';
 import { LiveError, fail } from './config.js';
 import * as replacementOrchestrator from './launcher-replace.js';
@@ -100,6 +102,7 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
       || op.agent.session?.id !== config.ownedSessionId || op.agent.session.header?.origin === 'subagent') fail('WRONG_AGENT');
     if (currentBinding) currentBinding.assertOwned(op.agent);
     else if (op.agent.session.header?.cwd !== config.workspace) fail('WRONG_WORKSPACE');
+    assertWorkingDirectory(ctx, config, op.agent);
   };
   function liveChildMatches(op, record, status) {
     try {
@@ -366,9 +369,10 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
       const child = record.agent, member = op.members[role], route = op.controls.roles[role].route;
       try {
         op.gate.track(role, info.id);
+        authorizeTeam(op.controls, readAuthorizedRoutes(ctx, op.agent.session));
         if (!child || child.id !== info.id || child.session?.id !== info.id
           || child.session.header?.origin !== 'subagent' || child.session.header.parentSession !== config.ownedSessionId
-          || ctx.workingDirectory.get(child.session) !== config.workspace
+          || !childWorkingDirectoryMatches(ctx, config, op.agent, child)
           || ctx.agentPresets.composedPreset(child.ctx) !== member.agentPreset
           || child.model.current()?.provider !== route.provider || child.model.current()?.model !== route.model
           || child.model.current()?.reasoningEffort !== route.reasoningEffort || child.options?.maxTokens !== 1024
@@ -442,6 +446,7 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
       if (index < 0) fail('SEED_TASK_DEPENDENCY_INVALID');
       const seed = remaining.splice(index, 1)[0];
       assertCurrent(op, op.signal); board(op);
+      authorizeTeam(op.controls, readAuthorizedRoutes(ctx, op.agent.session));
       op.toolAuthority.assertAvailable();
       let created;
       const request = { subject: seed.subject, description: seed.description,
@@ -457,6 +462,8 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
     }
   }
   async function createChild(op, role, toolSet) {
+    assertCurrent(op, op.signal);
+    authorizeTeam(op.controls, readAuthorizedRoutes(ctx, op.agent.session));
     op.toolAuthority.assertAvailable();
     const member = op.members[role], record = { role, end: deferred(), ended: false, calls: [], results: new Map(),
       reservations: new Map(), scopeDenials: [], additionalRuns: new Map(), additionalTurns: 0,
@@ -465,7 +472,7 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
     const call = makeLauncherSpawnCall(member, { workspace: config.workspace, prompt: startupPrompt(member, op, template) });
     record.callId = call.id; op.dispatchRole = role;
     try {
-      const batch = await op.agent.ctx.tools.execute({ agent: op.agent, signal: op.signal, toolSet, calls: [call] });
+      const batch = await hostAdapter(ctx).execute(op.agent.ctx, toolSet, { agent: op.agent, signal: op.signal, calls: [call] });
       const result = parseLauncherSpawnBatch(batch, call, member);
       if (!result.ok) { op.delegationFailure = result.delegationFailure; fail(result.code); }
       assertCurrent(op, op.signal);
@@ -507,13 +514,14 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
             modelDiscovery: false, allowedAgentPresets: template.members.map(member => member.agentPreset),
             agentOptions: { maxTokens: 1024 }, maxDepth: 1 });
           await mounted; assertCurrent(op, op.signal);
-          await preflightTeam(op.controls, ctx.sessionProjections.stateOf(agent.session, 'subagentModelSelectionPolicy'), ctx.llm, op.signal);
+          await preflightTeam(op.controls, readAuthorizedRoutes(ctx, agent.session), ctx.llm, op.signal);
           assertCurrent(op, op.signal);
           await assertOwned(agent); assertCurrent(op, op.signal);
-          authorizeTeam(op.controls, ctx.sessionProjections.stateOf(agent.session, 'subagentModelSelectionPolicy'));
-          toolSet = await agent.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal: op.signal });
+          authorizeTeam(op.controls, readAuthorizedRoutes(ctx, agent.session));
+          toolSet = await hostAdapter(ctx).capture(agent.ctx, agent, agent.model.current(), op.signal);
           assertCurrent(op, op.signal);
-          if (!toolSet.view(agent).has(SPAWN)) fail('SCOPED_NATIVE_TOOL_UNAVAILABLE');
+          authorizeTeam(op.controls, readAuthorizedRoutes(ctx, agent.session));
+          if (!toolSet.names.includes(SPAWN)) fail('SCOPED_NATIVE_TOOL_UNAVAILABLE');
           // The durable raw projection is readable even while native Team APIs are disabled.
           const before = projection(op); op.priorMode = ctx.agentTeams.isEnabled(agent);
           op.expectedBoard = snapshotLauncherBoard(before);
@@ -523,6 +531,7 @@ export async function applyLauncher(ctx, rawConfig, nativeSubagent, controlEntry
           if (currentBinding?.replacementOwner) {
             await createReplacementStore(ctx.settings, agent.id).ensure(currentBinding.baseBinding);
             assertCurrent(op, op.signal);
+            authorizeTeam(op.controls, readAuthorizedRoutes(ctx, agent.session));
           }
           op.mutationsStarted = true;
           try { await ctx.agentTeams.setEnabled(agent, true, op.signal); }

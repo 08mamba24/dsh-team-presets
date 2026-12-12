@@ -1,15 +1,17 @@
 import { createHash } from 'node:crypto';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CONTRACT_EXPORTS, SUITE_NAMES, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
+import { contractExportsFor, NPM_CHECKS, suitesFor, migrationCoverageFor, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
 
 export const UPSTREAM = 'deepseek-ai/deepseek-harness';
 export const BASELINE = { version: '0.2.2-rc.5', commit: '9c2670d3bce5275e0d1610272958121af87787bb' };
 // Source-review attestations complement, rather than replace, archive admission.
 // Extend only in the reviewed support-update PR.
-export const REVIEWED_SOURCE_COMMITS = { [BASELINE.version]: BASELINE.commit };
+export const REVIEWED_SOURCE_COMMITS = { [BASELINE.version]: BASELINE.commit,
+  '0.3.0-rc.1': 'bb6cdc38265d7e445b9ae6e18ff025cc918a9b87' };
 export const TARGETS = ['mac-arm64', 'win-x64'];
 // Original reviewed distributions are separate regression controls.
 export const REVIEWED_INSTALLERS = {
@@ -20,11 +22,11 @@ export const REVIEWED_INSTALLERS = {
     url: 'https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-0.2.2-rc.5-win-x64.exe',
     sha256: '013e28bc8c714749331308386d814108336851914d243aa6bcfd14de1ab30923' },
 };
-const MARKER = /<!-- dsh-upstream-compat:v1 ([A-Za-z0-9+/=]+) -->/;
+const MARKER = /<!-- dsh-upstream-compat:v([12]) ([A-Za-z0-9+/=]+) -->/;
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$/;
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
-const nativePath = /\/(?:subagent|tool-subagent|tool-subagent-control|agent-team|tool-agent-team|agent|agent-loop|agent-preset|agent-preset-registry|scope|tools|tool-executor-native|settings|config-editor|app-boot|official-bundles)\/(?:src\/.*\.[cm]?[jt]s|package\.json)$/;
+const nativePath = /\/(?:subagent|tool-subagent|tool-subagent-control|agent-team|tool-agent-team|agent|agent-loop|agent-preset|agent-preset-registry|scope|tools|tool-executor-native|tool-registry-native|tool-registry-ptc|session|session-data|session-store|session-data-persisted|session-projection|subagent-model-selection|settings|config-editor|app-boot|official-bundles)\/(?:src\/.*\.[cm]?[jt]s|package\.json)$/;
 const fail = message => { throw new Error(message); };
 const checkedVersion = v => typeof v === 'string' && v.length < 80 && VERSION.test(v) ? v : fail('Invalid Harness version');
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -51,6 +53,21 @@ export function selectReleases(releases, minimum = BASELINE.version) {
   return releases.filter(r => !r.draft && typeof r.tag_name === 'string' && r.tag_name.startsWith('dsh-v')
     && VERSION.test(r.tag_name.slice(5)) && compareVersions(r.tag_name.slice(5), minimum) >= 0)
     .sort((a, b) => compareVersions(a.tag_name.slice(5), b.tag_name.slice(5)));
+}
+
+/** A trusted compatibility-branch push already names one upstream observation.
+ * Manual selection wins; schedules keep their all-release discovery behavior. */
+export function upstreamTagForTrigger({ tag, eventName, ref } = {}) {
+  if (tag) {
+    const version = typeof tag === 'string' && tag.startsWith('dsh-v') ? tag.slice(5) : undefined;
+    if (!version || VERSION.exec(version)?.[0] !== version) fail('Invalid explicit upstream tag');
+    return tag;
+  }
+  const prefix = 'refs/heads/compat/dsh-v';
+  if (eventName !== 'push' || typeof ref !== 'string' || !ref.startsWith(prefix)) return undefined;
+  const version = ref.slice(prefix.length);
+  if (!version || VERSION.exec(version)?.[0] !== version) fail('Invalid compatibility-branch upstream version');
+  return 'dsh-v' + version;
 }
 
 // This deliberately accepts only the three scalar fields used in the official
@@ -86,16 +103,19 @@ export function sourceDelta(before, after) {
 
 export function fingerprint(c) {
   return digest({ version: c.version, commit: c.commit, target: c.target, artifact: c.artifact,
-    plugin: c.plugin, source: c.source, validation: c.validation });
+    plugin: c.plugin, source: c.source, validation: c.validation, entrypoint: c.entrypoint, probe: c.probe });
 }
 
 async function validationDigest() {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const files = ['.github/scripts/upstream-compat.mjs', '.github/scripts/upstream-contract.mjs',
+    '.github/workflows/upstream-compat.yml',
     '.github/scripts/accept-upstream-host.mjs', '.github/scripts/inspect-upstream-runtime.mjs',
     'scripts/accept-native-admission.mjs', 'scripts/native-admission-check.mjs', 'scripts/native-error.mjs',
     'scripts/accept-native-replacement-store.mjs', 'scripts/probe-native-team-addressing.mjs',
-    'scripts/accept-native-replacement.mjs'];
+    'scripts/accept-native-replacement.mjs', 'scripts/probe-native-role-tools.mjs',
+    'scripts/accept-native-multi-role.mjs', 'scripts/native-runtime.mjs',
+    '.github/scripts/accept-upstream-npm.mjs', 'scripts/probe-upstream-interfaces.mjs'];
   return digest(await Promise.all(files.map(async path => [path, digest(await readFile(join(root, path), 'utf8'))])));
 }
 
@@ -106,10 +126,11 @@ export function shouldProbe(last, fp, now = Date.now(), force = false) {
 
 export function normalizeResult(c, raw) {
   const invalid = reason => ({ fingerprint: c.fingerprint, version: c.version, target: c.target,
-    status: 'infrastructure-error', reason, checkedAt: new Date().toISOString() });
+    status: 'infrastructure-error', stage: 'receipt', reason, checkedAt: new Date().toISOString() });
   const statuses = ['verified', 'needs-review', 'incompatible', 'infrastructure-error'];
   if (!raw || raw.fingerprint !== c.fingerprint || raw.target !== c.target || raw.version !== c.version
     || raw.commit !== c.commit || raw.validation !== c.validation || !samePlugin(raw.plugin, c.plugin)
+    || raw.entrypoint !== c.entrypoint || raw.probe !== c.probe
     || !statuses.includes(raw.status)) return invalid('Missing or mismatched platform receipt');
   if (raw.status === 'infrastructure-error') return raw;
   if (raw.status === 'needs-review' && !c.artifact) {
@@ -118,13 +139,15 @@ export function normalizeResult(c, raw) {
       && raw.reason === c.pendingReason ? raw : invalid('No attested artifact or valid pending reason');
   }
   const sourceHead = 'tgz-sha256:' + raw.pluginSha256;
+  const suiteNames = suitesFor(c.version);
   const exactSet = (actual, expected) => Array.isArray(actual) && actual.length === expected.length
     && new Set(actual).size === expected.length && expected.every(value => actual.includes(value));
   const contracts = raw.contract?.packages;
+  const expectedContracts = contractExportsFor(c.version);
   const contractValid = raw.contract?.passed === true && raw.contract.sourceHead === sourceHead
     && Array.isArray(raw.contract.errors) && raw.contract.errors.length === 0 && Array.isArray(contracts)
-    && exactSet(contracts.map(p => p?.name), Object.keys(CONTRACT_EXPORTS).map(n => '@deepseek-ai/' + n))
-    && contracts.every(p => exactSet(p.exports, CONTRACT_EXPORTS[p.name.slice(13)])
+    && exactSet(contracts.map(p => p?.name), Object.keys(expectedContracts).map(n => '@deepseek-ai/' + n))
+    && contracts.every(p => exactSet(p.exports, expectedContracts[p.name.slice(13)])
       && (p.name === '@deepseek-ai/cordis' || p.version === c.version));
   const artifactValid = c.artifact && DIGEST.test(raw.installerSha256 ?? '')
     && typeof raw.installerSha512 === 'string' && Buffer.from(raw.installerSha512, 'base64').length === 64
@@ -140,7 +163,7 @@ export function normalizeResult(c, raw) {
     const proof = raw.failureProof;
     const apiAssertions = failureAssertions(raw.contract);
     const valid = proof && proof.stage === raw.stage && (proof.stage === 'contract' && proof.suite === 'contract'
-      || proof.stage === 'native' && SUITE_NAMES.includes(proof.suite))
+      || proof.stage === 'native' && suiteNames.includes(proof.suite))
       && proof.sourceHead === sourceHead && DIGEST.test(proof.receiptSha256 ?? '')
       && DIGEST.test(proof.harnessSha256 ?? '')
       && Array.isArray(proof.assertions) && proof.assertions.length > 0 && proof.assertions.every(isFailureAssertion)
@@ -158,7 +181,7 @@ export function normalizeResult(c, raw) {
   }
   if (raw.status === 'verified' || raw.status === 'needs-review' && raw.candidateChecksPassed === true) {
     if (raw.admission !== 'reviewed' || !installValid
-      || !contractValid || !Array.isArray(raw.suites) || !exactSet(raw.suites.map(s => s?.name), SUITE_NAMES)
+      || !contractValid || !Array.isArray(raw.suites) || !exactSet(raw.suites.map(s => s?.name), suiteNames)
       || raw.suites.some(s => s.passed !== true || !Number.isInteger(s.checks) || s.checks < 1
         || s.sourceHead !== sourceHead || !DIGEST.test(s.receiptSha256 ?? '') || !DIGEST.test(s.harnessSha256 ?? ''))
       || !Array.isArray(raw.classificationChecks)
@@ -176,6 +199,16 @@ export function normalizeResult(c, raw) {
       return invalid('Incomplete native contract, installation or exact suite proof');
     }
   } else return invalid('No executed proof for this status/stage');
+  const migration = migrationCoverageFor(c.version);
+  if (migration.status !== 'verified') {
+    if (raw.migrationCoverage?.status !== 'not-verified'
+      || !exactSet(raw.migrationCoverage.suites, migration.suites)
+      || typeof raw.migrationCoverage.reason !== 'string' || !raw.migrationCoverage.reason) {
+      return invalid('Missing explicit cross-version legacy migration boundary');
+    }
+    return { ...raw, status: 'needs-review', nativeChecksPassed: true, candidateChecksPassed: true,
+      reason: 'Native core checks passed; cross-version legacy migration remains not verified' };
+  }
   if (raw.status === 'verified' && (c.source?.reviewed !== true || c.plugin?.kind !== 'release')) {
     return { ...raw, status: 'needs-review', candidateChecksPassed: true,
       reason: c.plugin?.kind === 'source' ? 'Candidate checks passed; non-author review and published-byte verification are still required'
@@ -199,22 +232,54 @@ function verifiedFor(result, expected, target, control = false) {
   return fingerprint(c) === fp && normalizeResult(c, result).status === 'verified';
 }
 
+function interfacesFor(entry, entrypoint) {
+  const result = entry?.npm, expected = entry?.expected;
+  if (result?.interfaceChecksPassed !== true || !DIGEST.test(expected?.npm ?? '')) return false;
+  const c = { ...result, version: expected.version, commit: expected.commit, plugin: expected.plugin,
+    target: 'npm', probe: 'npm', entrypoint, validation: expected.validation, fingerprint: expected.npm };
+  return fingerprint(c) === expected.npm && normalizeNpmResult(c, result).status === 'needs-review';
+}
+
+function sourceChecksFor(entry, target, control = false) {
+  const result = (control ? entry?.controls : entry?.observations)?.[target], expected = entry?.expected;
+  const fp = (control ? expected?.controls : expected?.observations)?.[target];
+  if (expected?.plugin?.kind !== 'source' || result?.candidateChecksPassed !== true || !DIGEST.test(fp ?? '')) return false;
+  const c = { ...result, version: control ? BASELINE.version : expected.version,
+    commit: control ? BASELINE.commit : expected.commit, plugin: expected.plugin, validation: expected.validation,
+    target, entrypoint: 'current', probe: 'desktop', fingerprint: fp,
+    ...(control ? { artifact: REVIEWED_INSTALLERS[target] } : {}) };
+  const normalized = normalizeResult(c, result);
+  return fingerprint(c) === fp && normalized.status === 'needs-review' && normalized.candidateChecksPassed === true;
+}
+
 function stateFrom(issue) {
   if (issue.pull_request || issue.user?.login !== 'github-actions[bot]') return undefined;
   const match = issue.body?.match(MARKER);
   if (!match) return undefined;
   try {
-    const state = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'));
+    const bytes = Buffer.from(match[2], 'base64');
+    const state = JSON.parse((match[1] === '2' ? inflateRawSync(bytes, { maxOutputLength: 4 * 1024 * 1024 }) : bytes).toString('utf8'));
     if (VERSION.test(state.version) && state.observations && typeof state.observations === 'object') return state;
   } catch { /* An invalid marker is not ownership or deduplication evidence. */ }
 }
 
 export function renderIssue(state) {
   const lines = [`Harness **${checkedVersion(state.version)}** compatibility with DSH Team.`, '',
+    'Published plugin TGZ (source/candidate checks never replace these results):', '',
     '| Platform | Result | Runtime / package evidence |', '| --- | --- | --- |'];
   for (const target of TARGETS) {
     const r = state.observations[target];
     lines.push(`| ${target} | ${r?.status ?? 'not-tested'} | ${r?.runUrl ? `[Actions](${r.runUrl})` : 'No run receipt'} |`);
+  }
+  if (state.entrypoints) {
+    lines.push('### Independent entrypoints', '',
+      '| Entrypoint | Exact plugin | npm interfaces | macOS | Windows |', '| --- | --- | --- | --- | --- |');
+    for (const [name, entry] of Object.entries(state.entrypoints)) {
+      const id = entry.plugin?.tag ?? entry.plugin?.commit ?? 'unknown';
+      lines.push(`| ${name} | \`${id}\` | ${entry.npm?.status ?? 'not-tested'} | ${entry.observations?.['mac-arm64']?.status ?? 'not-tested'} | ${entry.observations?.['win-x64']?.status ?? 'not-tested'} |`);
+      if (entry.npm) lines.push(`\n${name} npm: stage=\`${entry.npm.stage ?? 'unknown'}\`, upstream=\`${entry.npm.commit}\`, plugin=\`${entry.npm.plugin?.commit}\`. ${String(entry.npm.reason ?? '').replace(/[\r\n]/g, ' ').slice(0, 500)}\n`);
+    }
+    lines.push('', 'npm probes check module loading and selected real host interfaces only; they do not establish Desktop, full Team lifecycle, GUI or paid-provider readiness.', '');
   }
   lines.push('', 'Results are specific to the recorded plugin build and official installer bytes. Unknown archive admission is **needs-review**, not a demonstrated API conflict. GUI and paid-provider behavior are not tested.', '');
   lines.push('Reviewed rc.5 regression controls: ' + TARGETS.map(t => `${t}: **${state.controls?.[t]?.status ?? 'not-tested'}**`).join('; '), '');
@@ -238,8 +303,10 @@ export function renderIssue(state) {
     '- [ ] After merge, publish a new plugin TGZ and checksum, then update the existing community catalog tarball entry and verify its public readback.',
     '- [ ] Run the monitor against the published plugin again. The same version Issue closes only after both platform receipts verify the exact build.', '',
     'See [upstream maintenance instructions](../blob/main/docs/UPSTREAM-COMPATIBILITY.md). Human discussion belongs in comments; the monitor owns this report body.', '',
-    `<!-- dsh-upstream-compat:v1 ${Buffer.from(JSON.stringify(state)).toString('base64')} -->`);
-  return lines.join('\n');
+    `<!-- dsh-upstream-compat:v2 ${deflateRawSync(Buffer.from(JSON.stringify(state))).toString('base64')} -->`);
+  const body = lines.join('\n');
+  if (body.length > 65536) fail('Compatibility Issue exceeds GitHub body limit; full evidence remains in summary artifact');
+  return body;
 }
 
 export async function publishVersion(api, repo, state, issues) {
@@ -247,7 +314,10 @@ export async function publishVersion(api, repo, state, issues) {
   if (matches.length > 1) fail('Duplicate managed version Issues; reconcile before writing');
   const body = renderIssue(state), title = `[upstream-compat] Harness ${checkedVersion(state.version)}`;
   if (!matches.length && issues.some(i => i.title === title)) fail('Existing version Issue has no verifiable managed state');
-  const closed = state.expected?.version === state.version && TARGETS.every(t =>
+  const npmReady = !state.entrypoints || interfacesFor(state.entrypoints.published, 'published');
+  const currentReady = !state.entrypoints || interfacesFor(state.entrypoints.current, 'current')
+    && TARGETS.every(t => sourceChecksFor(state.entrypoints.current, t) && sourceChecksFor(state.entrypoints.current, t, true));
+  const closed = npmReady && currentReady && state.expected?.version === state.version && TARGETS.every(t =>
     verifiedFor(state.observations[t], state.expected, t) && verifiedFor(state.controls?.[t], state.expected, t, true));
   let issue = matches[0];
   if (!issue) issue = await api(`repos/${repo}/issues`, { method: 'POST', body: { title, body } });
@@ -304,30 +374,68 @@ async function fetchFeed(target) {
   return { ...artifact, ...await fetchArtifactHead(artifact.url) };
 }
 
-export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader = fetchArtifactHead, repo, tag, force = false, pluginRef,
+/** Published aliases remain release-only for v1 report consumers. */
+function syncPublished(state) {
+  const published = state.entrypoints?.published;
+  if (published) {
+    state.observations = published.observations;
+    state.controls = published.controls;
+    state.expected = published.expected;
+  }
+}
+
+function priorEntrypoint(state, name) {
+  if (state?.entrypoints?.[name]) return structuredClone(state.entrypoints[name]);
+  // Older candidate runs must never be reinterpreted as release evidence.
+  if (name === 'published' && state?.expected?.plugin?.kind === 'release') {
+    return { observations: structuredClone(state.observations ?? {}),
+      controls: structuredClone(state.controls ?? {}), expected: structuredClone(state.expected) };
+  }
+  return { observations: {}, controls: {} };
+}
+
+/** Match the maintenance reader's trusted GitHub run boundary. Pushes are previews. */
+export function canPublishRun({ eventName, ref, sha, defaultBranch }) {
+  return ['schedule', 'workflow_dispatch'].includes(eventName)
+    && typeof defaultBranch === 'string' && defaultBranch.length > 0
+    && ref === `refs/heads/${defaultBranch}` && SHA.test(sha ?? '');
+}
+
+export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader = fetchArtifactHead, repo, tag, force = false, pluginRef, run = {},
   now = Date.now() }) {
   repoName(repo);
-  const [allReleases, issues, baseTree] = await Promise.all([
+  const [allReleases, issues, baseTree, repository, pluginReleases] = await Promise.all([
     pages(api, `repos/${UPSTREAM}/releases`), pages(api, `repos/${repo}/issues?state=all`),
-    api(`repos/${UPSTREAM}/git/trees/${BASELINE.commit}?recursive=1`),
+    api(`repos/${UPSTREAM}/git/trees/${BASELINE.commit}?recursive=1`), api(`repos/${repo}`),
+    pages(api, `repos/${repo}/releases`),
   ]);
-  let plugin;
+  if (typeof repository.default_branch !== 'string' || !repository.default_branch) fail('Default branch unavailable');
+  // A queued run may start after main has advanced. Its code and receipt authority
+  // belong to the triggering SHA; branch previews can still inspect current main.
+  const defaultBranchRun = run.ref === `refs/heads/${repository.default_branch}`;
+  if (defaultBranchRun && !SHA.test(run.sha ?? '')) fail('Invalid default-branch run SHA');
+  const currentRef = defaultBranchRun ? run.sha : repository.default_branch;
+  const current = await api(`repos/${repo}/commits/${encodeURIComponent(currentRef)}`);
+  if (!SHA.test(current.sha)) fail('Default branch did not resolve to an exact commit');
+  if (defaultBranchRun && current.sha !== run.sha) fail('Default-branch run SHA did not resolve exactly');
+  const candidates = pluginReleases.filter(r => !r.draft && /^v\d/.test(r.tag_name)
+    && VERSION.test(r.tag_name.slice(1))).sort((a, b) => compareVersions(b.tag_name.slice(1), a.tag_name.slice(1)));
+  const latest = candidates.find(r => r.assets?.some(a => a.name.endsWith('.tgz')));
+  const asset = latest?.assets.find(a => a.name.endsWith('.tgz'));
+  if (!asset?.digest?.match(/^sha256:[a-f0-9]{64}$/)
+    || !asset.browser_download_url.startsWith(`https://github.com/${repo}/releases/download/`)) fail('No verifiable published plugin TGZ');
+  const releaseCommit = await api(`repos/${repo}/commits/${encodeURIComponent(latest.tag_name)}`);
+  if (!SHA.test(releaseCommit.sha)) fail('Published plugin tag did not resolve to an exact commit');
+  const plugins = {
+    published: { kind: 'release', tag: latest.tag_name, commit: releaseCommit.sha, repo,
+      url: asset.browser_download_url, sha256: asset.digest.slice(7) },
+    current: { kind: 'source', commit: current.sha, repo, ref: repository.default_branch },
+  };
   if (pluginRef) {
     if (!SHA.test(pluginRef)) fail('plugin_ref must be an exact commit in this repository');
     const verified = await api(`repos/${repo}/commits/${pluginRef}`);
     if (verified.sha !== pluginRef) fail('Candidate commit could not be resolved');
-    plugin = { kind: 'source', commit: pluginRef, repo };
-  } else {
-    const releases = await pages(api, `repos/${repo}/releases`);
-    const candidates = releases.filter(r => !r.draft && /^v\d/.test(r.tag_name)
-      && VERSION.test(r.tag_name.slice(1))).sort((a, b) => compareVersions(b.tag_name.slice(1), a.tag_name.slice(1)));
-    const latest = candidates.find(r => r.assets?.some(a => a.name.endsWith('.tgz')));
-    const asset = latest?.assets.find(a => a.name.endsWith('.tgz'));
-    if (!asset?.digest?.match(/^sha256:[a-f0-9]{64}$/)
-      || !asset.browser_download_url.startsWith(`https://github.com/${repo}/releases/download/`)) fail('No verifiable published plugin TGZ');
-    const commit = await api(`repos/${repo}/commits/${encodeURIComponent(latest.tag_name)}`);
-    plugin = { kind: 'release', tag: latest.tag_name, commit: commit.sha, repo,
-      url: asset.browser_download_url, sha256: asset.digest.slice(7) };
+    plugins.candidate = { kind: 'source', commit: pluginRef, repo };
   }
   const feeds = Object.fromEntries(await Promise.all(TARGETS.map(async target => {
     try { return [target, await feedReader(target)]; }
@@ -338,7 +446,7 @@ export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader
   const selected = tag ? releases.filter(r => r.tag_name === tag) : releases;
   if (!selected.length) fail('No matching published Harness release');
   const validation = await validationDigest();
-  const cases = [], states = {};
+  const cases = [], npmCases = [], states = {};
   for (const release of selected) {
     const version = release.tag_name.slice(5);
     const resolved = await api(`repos/${UPSTREAM}/commits/${encodeURIComponent(release.tag_name)}`);
@@ -347,64 +455,137 @@ export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader
       : await api(`repos/${UPSTREAM}/git/trees/${resolved.sha}?recursive=1`);
     const source = { ...sourceDelta(baseTree, tree), reviewed: REVIEWED_SOURCE_COMMITS[version] === resolved.sha };
     const prior = issues.map(stateFrom).find(s => s?.version === version);
-    states[version] = prior ?? { version, observations: {} };
-    states[version].expected = { version, commit: resolved.sha, plugin, validation,
-      observations: {}, controls: prior?.expected?.controls ?? {} };
+    const state = states[version] = { version, schemaVersion: 2, entrypoints: {} };
+    // A candidate result remains visible when a later schedule checks release/main.
+    if (prior?.entrypoints?.candidate && !plugins.candidate) state.entrypoints.candidate = structuredClone(prior.entrypoints.candidate);
+    for (const [entrypoint, plugin] of Object.entries(plugins)) {
+      const entry = state.entrypoints[entrypoint] = priorEntrypoint(prior, entrypoint);
+      entry.plugin = plugin;
+      entry.expected = { version, commit: resolved.sha, plugin, validation, observations: {},
+        controls: entry.expected?.controls ?? {} };
+      for (const target of TARGETS) {
+        const feed = feeds[target];
+        let artifact = feed.version === version ? feed : null, historicalError;
+        const retained = prior?.entrypoints?.published?.observations?.[target]?.artifact
+          ?? prior?.observations?.[target]?.artifact;
+        if (!artifact && !feed.error && compareVersions(feed.version, version) > 0 && retained) {
+          try {
+            const original = parseFeed(`version: ${version}\npath: ${retained.url}\nsha512: ${retained.sha512}\n`, target);
+            artifact = { ...original, ...await headReader(original.url) };
+          } catch (error) { historicalError = error.message; }
+        }
+        const c = { version, tag: release.tag_name, commit: resolved.sha, target, artifact, plugin, source, validation,
+          entrypoint, probe: 'desktop',
+          pendingReason: historicalError ?? feed.error ?? (!artifact ? `Official ${target} feed has not published this version` : null) };
+        c.fingerprint = fingerprint(c);
+        entry.expected.observations[target] = c.fingerprint;
+        if (shouldProbe(entry.observations[target], c.fingerprint, now, force)) {
+          cases.push({ ...c, runner: target === 'mac-arm64' ? 'macos-15' : 'windows-2022' });
+        }
+      }
+      const npm = { version, tag: release.tag_name, commit: resolved.sha, target: 'npm', plugin, source, validation,
+        entrypoint, probe: 'npm', runner: 'ubuntu-latest' };
+      npm.fingerprint = fingerprint(npm);
+      entry.expected.npm = npm.fingerprint;
+      if (shouldProbe(entry.npm, npm.fingerprint, now, force)) npmCases.push(npm);
+    }
+    syncPublished(state);
+  }
+  for (const [entrypoint, plugin] of Object.entries(plugins)) {
+    if (!cases.some(c => c.entrypoint === entrypoint)) continue;
     for (const target of TARGETS) {
-      const feed = feeds[target];
-      let artifact = feed.version === version ? feed : null, historicalError;
-      const retained = prior?.observations[target]?.artifact;
-      // A previously observed official feed is an attestation for its original
-      // bytes, even after the live feed advances. Revalidate its URL and HTTP
-      // object; never skip an old tag move or invent a historical download URL.
-      if (!artifact && !feed.error && compareVersions(feed.version, version) > 0 && retained) {
-        try {
-          const original = parseFeed(`version: ${version}\npath: ${retained.url}\nsha512: ${retained.sha512}\n`, target);
-          artifact = { ...original, ...await headReader(original.url) };
-        } catch (error) { historicalError = error.message; }
-      }
-      const c = { version, tag: release.tag_name, commit: resolved.sha, target, artifact, plugin, source, validation,
-        pendingReason: historicalError ?? feed.error ?? (!artifact ? `Official ${target} feed has not published this version` : null) };
-      c.fingerprint = fingerprint(c);
-      states[version].expected.observations[target] = c.fingerprint;
-      if (shouldProbe(prior?.observations[target], c.fingerprint, now, force)) {
-        cases.push({ ...c, runner: target === 'mac-arm64' ? 'macos-15' : 'windows-2022' });
-      }
+      const control = { version: BASELINE.version, tag: 'dsh-v' + BASELINE.version,
+        commit: BASELINE.commit, target, control: true, artifact: REVIEWED_INSTALLERS[target],
+        plugin, validation, entrypoint, probe: 'desktop', source: { ...sourceDelta(baseTree, baseTree), reviewed: true },
+        runner: target === 'mac-arm64' ? 'macos-15' : 'windows-2022' };
+      control.fingerprint = fingerprint(control); cases.push(control);
+      for (const state of Object.values(states)) state.entrypoints[entrypoint].expected.controls[target] = control.fingerprint;
     }
   }
-  if (cases.length) for (const target of TARGETS) {
-    const control = { version: BASELINE.version, tag: 'dsh-v' + BASELINE.version,
-      commit: BASELINE.commit, target, control: true, artifact: REVIEWED_INSTALLERS[target],
-      plugin, validation, source: { ...sourceDelta(baseTree, baseTree), reviewed: true }, runner: target === 'mac-arm64' ? 'macos-15' : 'windows-2022' };
-    control.fingerprint = fingerprint(control); cases.push(control);
-    for (const state of Object.values(states)) state.expected.controls[target] = control.fingerprint;
+  return { schemaVersion: 2, status: 'planned', repo, createdAt: new Date(now).toISOString(),
+    plugin: plugins.published, plugins, states, cases, npmCases };
+}
+
+export function normalizeNpmResult(c, raw) {
+  const invalid = reason => ({ fingerprint: c.fingerprint, version: c.version, target: 'npm',
+    status: 'infrastructure-error', stage: 'receipt', reason, checkedAt: new Date().toISOString() });
+  if (!raw || raw.fingerprint !== c.fingerprint || raw.version !== c.version || raw.commit !== c.commit
+    || raw.target !== 'npm' || raw.probe !== 'npm' || raw.entrypoint !== c.entrypoint
+    || raw.validation !== c.validation || !samePlugin(raw.plugin, c.plugin)) return invalid('Missing or mismatched npm receipt');
+  if (raw.status === 'infrastructure-error') return raw;
+  const proof = raw.interfaceProbe, sourceHead = 'tgz-sha256:' + raw.pluginSha256;
+  if (!DIGEST.test(raw.pluginSha256 ?? '') || c.plugin.kind === 'release' && raw.pluginSha256 !== c.plugin.sha256
+    || !DIGEST.test(raw.dependencyDigest ?? '') || !DIGEST.test(raw.receiptSha256 ?? '')
+    || !DIGEST.test(raw.harnessSha256 ?? '') || raw.isolatedDataRemoved !== true
+    || proof?.hostVersion !== c.version || proof?.sourceHead !== sourceHead) return invalid('Incomplete npm identity or cleanup proof');
+  const status = classifyProbe(raw.outcome, proof, sourceHead);
+  if (status === 'incompatible' && raw.status === 'incompatible') return raw;
+  if (status !== 'passed' || raw.status !== 'needs-review' || raw.interfaceChecksPassed !== true
+    || proof.stage !== 'complete' || !Array.isArray(proof.checks) || proof.checks.length !== NPM_CHECKS.length
+    || !NPM_CHECKS.every(name => proof.checks.filter(check => check.name === name && check.passed).length === 1)) {
+    return invalid('No complete source-bound npm interface proof');
   }
-  return { schemaVersion: 1, status: 'planned', repo, createdAt: new Date(now).toISOString(), plugin, states, cases };
+  return raw;
+}
+
+/** Merge only the planned identity into its own report lane. */
+export function applyPlanResults(plan, raw, runUrl) {
+  const touched = new Set(), results = [];
+  for (const c of [...plan.cases, ...(plan.npmCases ?? [])]) {
+    const matches = raw.filter(r => r.fingerprint === c.fingerprint);
+    const result = c.probe === 'npm' ? normalizeNpmResult(c, matches.length === 1 ? matches[0] : undefined)
+      : normalizeResult(c, matches.length === 1 ? matches[0] : undefined);
+    Object.assign(result, { commit: c.commit, source: c.source, plugin: c.plugin, artifact: c.artifact,
+      validation: c.validation, entrypoint: c.entrypoint, probe: c.probe, runUrl });
+    results.push(result);
+    if (c.control) {
+      for (const [version, state] of Object.entries(plan.states)) {
+        const entry = state.entrypoints[c.entrypoint];
+        if (entry?.expected.controls[c.target] !== c.fingerprint) continue;
+        entry.controls[c.target] = result; touched.add(version);
+      }
+    } else {
+      const entry = plan.states[c.version].entrypoints[c.entrypoint];
+      if (c.probe === 'npm') entry.npm = result;
+      else entry.observations[c.target] = result;
+      touched.add(c.version);
+    }
+  }
+  for (const state of Object.values(plan.states)) syncPublished(state);
+  return { touched: [...touched], results };
 }
 
 async function main() {
   const command = process.argv[2], directory = resolve(process.env.COMPAT_OUTPUT_DIR ?? 'compat-output');
   const repo = repoName(process.env.GITHUB_REPOSITORY ?? '08mamba24/dsh-team-presets');
+  const run = { eventName: process.env.GITHUB_EVENT_NAME, ref: process.env.GITHUB_REF, sha: process.env.GITHUB_SHA };
   await mkdir(directory, { recursive: true });
   if (command === 'plan') {
     let plan;
-    try { plan = await makePlan({ repo, tag: process.env.COMPAT_TAG || undefined,
+    try { plan = await makePlan({ repo, run, tag: upstreamTagForTrigger({ tag: process.env.COMPAT_TAG,
+      eventName: process.env.GITHUB_EVENT_NAME, ref: process.env.GITHUB_REF }),
       pluginRef: process.env.COMPAT_PLUGIN_REF || undefined, force: process.env.COMPAT_FORCE === 'true' }); }
     catch (error) { plan = { status: 'infrastructure-error', repo, error: error.message, cases: [] }; process.exitCode = 1; }
     await writeFile(join(directory, 'plan.json'), JSON.stringify(plan, null, 2) + '\n');
     if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
-      `matrix=${JSON.stringify({ include: plan.cases })}\ncount=${plan.cases.length}\n`);
+      `matrix=${JSON.stringify({ include: plan.cases })}\ncount=${plan.cases.length}\nnpm_matrix=${JSON.stringify({ include: plan.npmCases ?? [] })}\nnpm_count=${plan.npmCases?.length ?? 0}\n`);
     console.log(JSON.stringify({ status: plan.status, cases: plan.cases.map(c => ({ version: c.version, target: c.target })), error: plan.error }));
   } else if (command === 'publish') {
     const plan = JSON.parse(await readFile(join(directory, 'plan.json'), 'utf8'));
     if (plan.repo !== repo) fail('Plan repository mismatch');
+    const repository = await ghApi(`repos/${repo}`);
+    const publish = process.env.COMPAT_PUBLISH === 'true'
+      && canPublishRun({ ...run, defaultBranch: repository.default_branch });
+    if (publish && plan.status === 'planned' && plan.plugins?.current?.commit !== run.sha) {
+      fail('Current plugin does not match the publishing run SHA');
+    }
     const issues = await pages(ghApi, `repos/${repo}/issues?state=all`);
     const runUrl = `https://github.com/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`;
     if (plan.status !== 'planned') {
       const title = '[upstream-compat] Monitor health';
       let issue = issues.find(i => i.title === title && i.user?.login === 'github-actions[bot]');
       const body = `Upstream observation could not complete. No compatibility claim was made.\n\n${plan.error}\n\n[Failed run](${runUrl})`;
-      if (process.env.COMPAT_PUBLISH === 'true') {
+      if (publish) {
         await ghApi(`repos/${repo}/issues${issue ? '/' + issue.number : ''}`,
           { method: issue ? 'PATCH' : 'POST', body: { title, body, ...(issue ? { state: 'open' } : {}) } });
       }
@@ -416,31 +597,26 @@ async function main() {
       try { const result = JSON.parse(await readFile(join(directory, name), 'utf8')); if (result) raw.push(result); }
       catch { /* An unreadable receipt becomes missing proof for its planned case. */ }
     }
-    const touched = new Set(), controls = {};
-    for (const c of plan.cases) {
-      const matches = raw.filter(r => r.fingerprint === c.fingerprint);
-      const result = normalizeResult(c, matches.length === 1 ? matches[0] : undefined);
-      Object.assign(result, { commit: c.commit, source: c.source, plugin: c.plugin, artifact: c.artifact, validation: c.validation, runUrl });
-      if (c.control) { controls[c.target] = result; continue; }
-      plan.states[c.version].observations[c.target] = result; touched.add(c.version);
-    }
+    const { touched, results } = applyPlanResults(plan, raw, runUrl);
     const published = [];
+    const saveSummary = () => writeFile(join(directory, 'summary.json'), JSON.stringify({ schemaVersion: 2,
+      repo, runUrl, monitorSha: process.env.GITHUB_SHA, published, states: plan.states }, null, 2) + '\n');
+    // Preserve the structured result even if Issue publication is unavailable.
+    await saveSummary();
     for (const version of touched) {
       const state = plan.states[version];
-      state.controls = controls;
-      if (process.env.COMPAT_PUBLISH === 'true') {
+      if (publish) {
         const issue = await publishVersion(ghApi, repo, state, issues);
         published.push({ version, issue: issue.html_url, state: issue.state });
       } else await writeFile(join(directory, `preview-${version}.md`), renderIssue(state));
     }
     const health = issues.find(i => i.title === '[upstream-compat] Monitor health' && i.user?.login === 'github-actions[bot]' && i.state === 'open');
-    if (health && process.env.COMPAT_PUBLISH === 'true') await ghApi(`repos/${repo}/issues/${health.number}`, { method: 'PATCH', body: { state: 'closed' } });
-    await writeFile(join(directory, 'summary.json'), JSON.stringify({ published, states: plan.states }, null, 2) + '\n');
+    if (health && publish) await ghApi(`repos/${repo}/issues/${health.number}`, { method: 'PATCH', body: { state: 'closed' } });
+    await saveSummary();
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
       `## Upstream compatibility\n\n${published.map(p => `- [${p.version}](${p.issue}): ${p.state}`).join('\n') || 'No new observations; unchanged inputs were deduplicated.'}\n`);
     console.log(JSON.stringify({ planned: plan.cases.length, published }));
-    if (Object.values(controls).some(r => r.status !== 'verified' && r.candidateChecksPassed !== true)
-      || [...touched].some(v => Object.values(plan.states[v].observations).some(r => r.status === 'infrastructure-error' || r.status === 'incompatible'))) process.exitCode = 1;
+    if (results.some(r => r.status === 'infrastructure-error' || r.status === 'incompatible')) process.exitCode = 1;
   } else fail('Usage: upstream-compat.mjs plan|publish');
 }
 

@@ -6,6 +6,7 @@ import * as roleTemplates from './src/role-templates.js';
 import { ROOT_SESSION_ID } from './src/replacement-store.js';
 import { applyTeamReplacement } from './src/team-replace.js';
 import { installRootAddressing } from './src/team-addressing.js';
+import { bindHostContext } from './src/host-adapter.js';
 
 const nativeConfiguration = await nativeConfigurationFromHost();
 const { Schema } = nativeConfiguration;
@@ -28,7 +29,8 @@ export const name = 'native-current-team';
 export const inject = ['commands', 'tools', 'agents', 'llm', 'subagents', 'agentPresets', 'sessionProjections', 'agentTeams', 'workingDirectory', 'skills', 'settings', 'sandboxPolicy', 'sessionQuery', 'sessions'];
 
 export async function apply(ctx, raw) {
-  const { nativeSubagent, controlEntry } = await nativeTeamFromHost();
+  const { nativeSubagent, controlEntry, loadAdapter } = await nativeTeamFromHost();
+  bindHostContext(ctx, await loadAdapter());
   const readTemplate = () => raw.template?.get();
   const launcher = await applyCurrentLauncher(ctx, { mode: raw.mode, template: readTemplate(),
     timeoutMs: raw.timeoutMs, maxStreams: raw.maxStreams }, nativeSubagent, controlEntry,

@@ -2,6 +2,7 @@ import { captureRoleToolAuthority, validRoleToolList } from './src/role-tools.js
 import { readReplacementRecord, eligibilityOf, candidateEligibility, STANDBY_TOOLS } from './src/member-replacement.js';
 import { REPLACEMENT_OWNER, readReplacementRow } from './src/replacement-store.js';
 import { isReusableLogicalTeamTaskDelegate, registerReusableLogicalTeamTaskDelegate } from './src/team-addressing.js';
+import { hostAdapter } from './src/host-adapter.js';
 
 const CONFIG_KEYS = ['ownedSessionId', 'roleName', 'personaPrompt', 'tools', 'standbyOperationId', 'replacementOwner'];
 const LEAD_NAME = 'lead';
@@ -171,8 +172,9 @@ export async function apply(ctx, raw) {
       const mask = [...new Set([...config.tools,
         ...(config.standbyOperationId === undefined ? [] : STANDBY_TOOLS)])];
       const authority = captureRoleToolAuthority(ctx, root, [mask]);
-      const shared = new Map(ctx.tools.definitions().map(tool => [tool.name, tool]));
-      const rootTools = new Map(ctx.tools.definitions(root).map(tool => [tool.name, tool]));
+      const adapter = hostAdapter(ctx);
+      const shared = new Map(adapter.definitions(ctx).map(tool => [tool.name, tool]));
+      const rootTools = new Map(adapter.definitions(ctx, root).map(tool => [tool.name, tool]));
       for (const name of mask) {
         if (name === 'send_message' || name === 'wait_agent') continue;
         const definition = rootTools.get(name);
@@ -180,7 +182,7 @@ export async function apply(ctx, raw) {
           // Keep the actual native schema/body and service closure. Never copy
           // a conditional registration without its private activation callback.
           const reusable = isReusableLogicalTeamTaskDelegate(definition);
-          if (ctx.tools.executable(name, root) !== definition && !reusable) fail('LAUNCHER_ROLE_TOOLS_UNAVAILABLE');
+          if (adapter.unconditional(ctx, name, root) !== definition && !reusable) fail('LAUNCHER_ROLE_TOOLS_UNAVAILABLE');
           const existing = delegated.get(name);
           if (existing !== undefined && existing !== definition) fail('LAUNCHER_ROLE_TOOLS_UNAVAILABLE');
           if (existing === undefined) {

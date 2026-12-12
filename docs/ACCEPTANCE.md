@@ -1,5 +1,17 @@
 # Acceptance and release scope
 
+## Harness 0.3.0-rc.1 source adaptation
+
+This change adapts the Team runtime and its compatibility checks to Harness 0.3.0-rc.1. It retains package version `0.6.0-rc.1` while under source review; it does not replace the existing release asset or install into a daily profile. The [Host matrix](HOST-COMPATIBILITY.md) identifies the exact official archives and upstream tag.
+
+Validation has separate boundaries:
+
+- Portable tests exercise authorization revocation, tool identity and scope restrictions, member-list shapes, live working-directory changes, and the versioned adapter contracts.
+- Isolated npm runtimes exercise real Cordis registration, Agent/session creation and native tool execution on 0.2.2-rc.5 and 0.3.0-rc.1. These tests use local provider fixtures, temporary data and no remote model calls. A missing physical App archive deliberately prevents npm from claiming full current-entry acceptance.
+- The upstream workflow checks each exact plugin entrypoint on macOS arm64 and Windows x64, records package and Host digests, and runs installed-package/native profile acceptance. Read the candidate PR's actual run and receipts; this description does not claim that an unexecuted platform passed.
+
+The existing published TGZ and former main fail the 0.3.0-rc.1 catalog/list probes; those records remain under their own identities even when the adaptation candidate passes. Their 0.2.2-rc.5 control results remain separate. A failing published entrypoint cannot be closed using candidate-only success. Final independent review, workflow provenance, exact installed package receipts and merged-source checks belong to the candidate's PR record.
+
 ## 0.6.0-rc.1 multi-member candidate
 
 [Published prerelease](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.1) from merged commit `bf505197a2a4d95847fe17283dc0ed88e91ad6ad`. The release TGZ is byte-identical to the package installed by [post-merge Windows run45040445737](https://github.com/08mamba24/dsh-team-presets/actions/runs/45040445737): outer lifecycle 44/44 and multi-member 17/17. The same TGZ passed the independent macOS private augmented verifier 19/19, retaining all 17 shipped scenarios and adding two real inspect-to-replacement mapping checks. Source, package and receipt digests are in the release acceptance summary.

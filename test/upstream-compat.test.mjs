@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { parseFeed, selectReleases, sourceDelta, fingerprint, shouldProbe, normalizeResult,
-  publishVersion, makePlan, BASELINE, REVIEWED_INSTALLERS, renderIssue } from '../.github/scripts/upstream-compat.mjs';
+  publishVersion, makePlan, BASELINE, REVIEWED_INSTALLERS, renderIssue, applyPlanResults, normalizeNpmResult } from '../.github/scripts/upstream-compat.mjs';
 import { isolatedEnvironment } from '../.github/scripts/accept-upstream-host.mjs';
-import { CONTRACT_EXPORTS, SUITE_NAMES, CLASSIFICATION_PROBES, classifyProbe } from '../.github/scripts/upstream-contract.mjs';
+import { CONTRACT_EXPORTS, SUITE_NAMES, CLASSIFICATION_PROBES, classifyProbe, contractExportsFor, suitesFor,
+  migrationCoverageFor } from '../.github/scripts/upstream-contract.mjs';
 import { nativeAdmissionCheck } from '../scripts/native-admission-check.mjs';
 import { describeNativeError } from '../scripts/native-error.mjs';
+import * as monitor from '../.github/scripts/upstream-compat.mjs';
 
 const sha = 'a'.repeat(40), hash = 'b'.repeat(64);
 const feed = `version: 0.2.2-rc.5\npath: >-\n  https://download.deepseek.com/dsh-desk/bin/mac-arm64/stable/deepseek-harness-0.2.2-rc.5-mac-arm64.zip\nsha512: >-\n  ${Buffer.alloc(64, 7).toString('base64')}\n`;
@@ -28,9 +33,9 @@ function verified(c) {
     installerSha256: c.artifact.sha256 ?? hash, installerSha512: c.artifact.sha512 ?? Buffer.alloc(64, 7).toString('base64'),
     pluginSha256: c.plugin.sha256 ?? hash, admission: 'reviewed', isolatedDataRemoved: true,
     install: { passed: true, name: 'dsh-subagent-live-rc2-local', version: '0.5.0-rc.7', bundleActivated: true },
-    contract: { passed: true, sourceHead, errors: [], packages: Object.entries(CONTRACT_EXPORTS)
+    contract: { passed: true, sourceHead, errors: [], packages: Object.entries(contractExportsFor(c.version))
       .map(([name, exports]) => ({ name: '@deepseek-ai/' + name, version: name === 'cordis' ? '4.0.0' : c.version, exports })) },
-    suites: SUITE_NAMES.map(name => ({ name, passed: true, checks: 5, sourceHead, receiptSha256: hash, harnessSha256: hash })),
+    suites: suitesFor(c.version).map(name => ({ name, passed: true, checks: 5, sourceHead, receiptSha256: hash, harnessSha256: hash })),
     classificationChecks: CLASSIFICATION_PROBES.map(([name, _fault, expected]) => ({ name, passed: true,
       sourceHead, receiptSha256: hash, expected, actual: expected, ...(expected === 'incompatible' ? { failureProof: {
         stage: 'native', suite: 'addressing', sourceHead, receiptSha256: hash, harnessSha256: hash,
@@ -141,7 +146,7 @@ test('one version keeps one Issue across repeat runs and reopens after a previou
     [{ title: '[upstream-compat] Harness ' + observation.version, user: { login: 'github-actions[bot]' }, body: 'corrupt' }]), /verifiable/);
 });
 
-test('a verified platform requires all six suites, CLI installation, reviewed admission and successful cleanup', () => {
+test('a verified platform requires every named suite, CLI installation, reviewed admission and successful cleanup', () => {
   const c = caseFor(), raw = verified(c);
   assert.equal(normalizeResult(c, raw).status, 'verified');
   for (const invalid of [{ ...raw, isolatedDataRemoved: false }, { ...raw, admission: 'unreviewed' },
@@ -281,6 +286,7 @@ test('planning consumes public prereleases and official feeds, without writing o
   const release = { tag_name: 'dsh-v0.2.2-rc.5', draft: false };
   const native = { tree: [{ type: 'blob', path: 'packages/agent/subagent/src/index.ts', sha }] };
   const api = async path => {
+    if (path === 'repos/owner/repo') return { default_branch: 'main' };
     if (path.startsWith('repos/owner/repo/issues')) return [];
     if (path.startsWith('repos/owner/repo/releases')) return [{ tag_name: 'v0.5.0-rc.7', draft: false,
       assets: [{ name: 'plugin.tgz', digest: 'sha256:' + hash,
@@ -294,9 +300,12 @@ test('planning consumes public prereleases and official feeds, without writing o
   const plan = await makePlan({ api, repo: 'owner/repo', feedReader: async target => ({
     ...parseFeed(feed, 'mac-arm64'), target,
   }) });
-  assert.equal(plan.cases.length, 4);
-  assert.deepEqual(plan.cases.filter(c => !c.control).map(c => c.target), ['mac-arm64', 'win-x64']);
-  assert.deepEqual(plan.cases.filter(c => c.control).map(c => c.target), ['mac-arm64', 'win-x64']);
+  assert.equal(plan.cases.length, 8);
+  for (const entrypoint of ['published', 'current']) {
+    assert.deepEqual(plan.cases.filter(c => !c.control && c.entrypoint === entrypoint).map(c => c.target), ['mac-arm64', 'win-x64']);
+    assert.deepEqual(plan.cases.filter(c => c.control && c.entrypoint === entrypoint).map(c => c.target), ['mac-arm64', 'win-x64']);
+  }
+  assert.equal(plan.npmCases.length, 2);
   assert.equal(plan.plugin.tag, 'v0.5.0-rc.7');
   assert.ok(plan.cases.every(c => /^[a-f0-9]{64}$/.test(c.validation)));
   assert.equal(plan.cases[0].source.changed.length, 0);
@@ -314,6 +323,7 @@ test('an old tag move is still observed after Desktop feeds advance; its atteste
   };
   const native = { tree: [{ type: 'blob', path: 'packages/agent/subagent/src/index.ts', sha }] };
   const api = async path => {
+    if (path === 'repos/owner/repo') return { default_branch: 'main' };
     if (path.startsWith('repos/owner/repo/issues')) return [{ user: { login: 'github-actions[bot]' }, body: renderIssue(previous) }];
     if (path.startsWith('repos/owner/repo/releases')) return [{ tag_name: packageInfo.tag, assets: [
       { name: 'plugin.tgz', digest: 'sha256:' + hash, browser_download_url: packageInfo.url }] }];
@@ -326,8 +336,338 @@ test('an old tag move is still observed after Desktop feeds advance; its atteste
   const plan = await makePlan({ api, repo: 'owner/repo', feedReader: async target => ({
     ...artifact(target), version: '0.2.2-rc.6',
   }), headReader: async () => ({ etag: 'same' }) });
-  const old = plan.cases.filter(c => !c.control && c.version === previous.version);
+  const old = plan.cases.filter(c => !c.control && c.version === previous.version && c.entrypoint === 'published');
   assert.equal(old.length, 2);
   assert.equal(old[0].artifact.sha512, previous.observations['mac-arm64'].artifact.sha512);
   assert.equal(old[0].commit, 'c'.repeat(40));
+});
+
+test('rc.1 proposes only the two feed-verified, platform-specific app archives', async () => {
+  const { hostVersionForArchive } = await import('../src/host-support.js');
+  const { readFile } = await import('node:fs/promises');
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const mac = 'a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff';
+  const win = 'a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1';
+  for (const [target, good, other] of [['darwin', mac, win], ['win32', win, mac]]) {
+    assert.equal(hostVersionForArchive(good, target), '0.3.0-rc.1');
+    assert.equal(hostVersionForArchive(other, target), undefined);
+    assert.equal(hostVersionForArchive(good.slice(0, -1) + '0', target), undefined);
+  }
+  assert.deepEqual(manifest.engines.dsh.split(' || '), ['0.2.2-rc.2', '0.2.2-rc.5', '0.3.0-rc.1']);
+});
+
+test('registry and session binding changes are visible to upstream comparison', () => {
+  const old = { tree: [{type:'blob',path:'packages/core/agent/src/index.ts',sha}] };
+  for (const pkg of ['tool-registry-native','tool-registry-ptc','session-data','session-store','subagent-model-selection']) {
+    const path = 'packages/core/' + pkg + '/src/index.ts';
+    assert.deepEqual(sourceDelta(old, {tree: [...old.tree,{type:'blob',path,sha}]}).changed, [path]);
+  }
+});
+
+const currentSha = 'c'.repeat(40), candidateSha = 'd'.repeat(40);
+function planApi(issues = []) {
+  const native = { tree: [{ type: 'blob', path: 'packages/agent/subagent/src/index.ts', sha }] };
+  return async path => {
+    if (path === 'repos/owner/repo') return { default_branch: 'main' };
+    if (path.startsWith('repos/owner/repo/issues')) return issues;
+    if (path.startsWith('repos/owner/repo/releases')) return [{ tag_name: 'v0.5.0-rc.7', draft: false,
+      assets: [{ name: 'plugin.tgz', digest: 'sha256:' + hash,
+        browser_download_url: 'https://github.com/owner/repo/releases/download/v0.5.0-rc.7/plugin.tgz' }] }];
+    if (path === 'repos/owner/repo/commits/main') return { sha: currentSha };
+    if ([currentSha, candidateSha].some(commit => path === 'repos/owner/repo/commits/' + commit)) return { sha: path.split('/').at(-1) };
+    if (path.startsWith('repos/owner/repo/commits/')) return { sha };
+    if (path.includes('/releases?')) return [{ tag_name: 'dsh-v0.2.2-rc.5', draft: false }];
+    if (path.includes('/commits/')) return { sha: BASELINE.commit };
+    if (path.includes('/git/trees/')) return native;
+    throw new Error('Unexpected endpoint: ' + path);
+  };
+}
+const testFeedReader = async target => parseFeed(feed.replaceAll('mac-arm64', target)
+  .replaceAll('.zip', target === 'win-x64' ? '.exe' : '.zip'), target);
+function npmPassed(c) {
+  return { ...c, status: 'needs-review', stage: 'complete', interfaceChecksPassed: true,
+    pluginSha256: hash, dependencyDigest: hash, receiptSha256: hash, harnessSha256: hash,
+    isolatedDataRemoved: true, outcome: { code: 0, signal: null, timedOut: false },
+    interfaceProbe: { passed: true, stage: 'complete', sourceHead: 'tgz-sha256:' + hash,
+      hostVersion: c.version, errors: [], checks: ['plugin-entries', 'role-tool-catalog', 'native-member-list']
+        .map(name => ({ name, passed: true })) }, checkedAt: new Date().toISOString() };
+}
+
+test('npm probes proceed before Desktop artifacts and bind release, main and candidate separately', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', pluginRef: candidateSha,
+    feedReader: async () => ({ version: '0.2.2-rc.4' }) });
+  assert.equal(plan.schemaVersion, 2);
+  assert.deepEqual(Object.keys(plan.plugins), ['published', 'current', 'candidate']);
+  assert.deepEqual(plan.npmCases.map(c => c.plugin.commit), [sha, currentSha, candidateSha]);
+  assert.equal(new Set([...plan.cases, ...plan.npmCases].map(c => c.fingerprint)).size, 15);
+  assert.ok(plan.cases.filter(c => !c.control).every(c => !c.artifact));
+  assert.ok(plan.npmCases.every(c => c.target === 'npm' && c.probe === 'npm'));
+  assert.equal(plan.states[BASELINE.version].expected.plugin.kind, 'release');
+});
+
+test('a successful source candidate cannot overwrite or close a failing published build', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', pluginRef: candidateSha, feedReader: testFeedReader });
+  const raw = plan.cases.map(c => {
+    const r = verified(c);
+    if (c.entrypoint !== 'published' || c.control) return r;
+    return { ...r, status: 'incompatible', stage: 'native', failureProof: {
+      stage: 'native', suite: 'addressing', sourceHead: r.contract.sourceHead,
+      receiptSha256: hash, harnessSha256: hash, assertions: [
+        { name: 'MemberListError', code: 'TEAM_ADDRESS_NATIVE_RESULT_INVALID', message: 'Old member list shape' }],
+    } };
+  });
+  applyPlanResults(plan, [...raw, ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+  const state = plan.states[BASELINE.version];
+  assert.equal(state.observations['mac-arm64'].status, 'incompatible');
+  for (const lane of ['current', 'candidate']) {
+    assert.equal(state.entrypoints[lane].observations['mac-arm64'].candidateChecksPassed, true);
+    assert.equal(state.entrypoints[lane].npm.interfaceChecksPassed, true);
+  }
+  let next;
+  const api = async (_path, { body }) => { next = { number: 1, ...body }; return next; };
+  await publishVersion(api, 'owner/repo', state, []);
+  assert.equal(next.state, 'open');
+  assert.match(next.body, /Published plugin TGZ/);
+});
+
+test('a repeated observation deduplicates every entrypoint without losing the published result', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  applyPlanResults(plan, [...plan.cases.map(verified), ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+  const previous = { user: { login: 'github-actions[bot]' }, body: renderIssue(plan.states[BASELINE.version]) };
+  const again = await makePlan({ api: planApi([previous]), repo: 'owner/repo', feedReader: testFeedReader });
+  assert.equal(again.cases.length, 0);
+  assert.equal(again.npmCases.length, 0);
+  assert.equal(again.states[BASELINE.version].observations['mac-arm64'].plugin.kind, 'release');
+});
+
+test('a queued default-branch run probes its own SHA and leaves advanced main for the next run', async () => {
+  const run = { eventName: 'schedule', ref: 'refs/heads/main', sha: currentSha };
+  const reads = [], base = planApi();
+  const api = async path => {
+    reads.push(path);
+    return path === 'repos/owner/repo/commits/main' ? { sha: candidateSha } : base(path);
+  };
+  const first = await makePlan({ api, repo: 'owner/repo', run, feedReader: testFeedReader });
+  assert.equal(first.plugins.current.commit, currentSha);
+  assert.ok(!reads.includes('repos/owner/repo/commits/main'));
+  assert.ok([...first.cases, ...first.npmCases].filter(c => c.entrypoint === 'current')
+    .every(c => c.plugin.commit === currentSha));
+  applyPlanResults(first, [...first.cases.map(verified), ...first.npmCases.map(npmPassed)],
+    'https://github.com/owner/repo/actions/runs/1');
+  const issue = { user: { login: 'github-actions[bot]' }, body: renderIssue(first.states[BASELINE.version]) };
+  const second = await makePlan({ api: planApi([issue]), repo: 'owner/repo',
+    run: { ...run, sha: candidateSha }, feedReader: testFeedReader });
+  assert.equal(second.cases.filter(c => c.entrypoint === 'current' && !c.control).length, 2);
+  assert.equal(second.npmCases.filter(c => c.entrypoint === 'current').length, 1);
+  assert.ok(second.cases.filter(c => c.entrypoint === 'current').every(c => c.plugin.commit === candidateSha));
+  assert.equal(second.cases.filter(c => c.entrypoint === 'published').length, 0);
+});
+
+test('default-branch run identity is exact for manual and push previews; feature previews retain main', async () => {
+  for (const eventName of ['workflow_dispatch', 'push']) {
+    const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader,
+      run: { eventName, ref: 'refs/heads/main', sha: candidateSha } });
+    assert.equal(plan.plugins.current.commit, candidateSha);
+  }
+  for (const sha of [undefined, 'main', 'abc']) await assert.rejects(() => makePlan({
+    api: planApi(), repo: 'owner/repo', feedReader: testFeedReader,
+    run: { eventName: 'schedule', ref: 'refs/heads/main', sha },
+  }), /run SHA/);
+  await assert.rejects(() => makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader,
+    run: { eventName: 'schedule', ref: 'refs/heads/main', sha: 'e'.repeat(40) } }), /did not resolve exactly/);
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', pluginRef: candidateSha,
+    feedReader: testFeedReader, run: { eventName: 'push', ref: 'refs/heads/compat/dsh-v0.3.0-rc.1', sha: candidateSha } });
+  assert.equal(plan.plugins.current.commit, currentSha);
+  assert.equal(plan.plugins.candidate.commit, candidateSha);
+  const manual = await makePlan({ api: planApi(), repo: 'owner/repo', pluginRef: candidateSha,
+    feedReader: testFeedReader, run: { eventName: 'workflow_dispatch', ref: 'refs/heads/main', sha: currentSha } });
+  assert.equal(manual.plugins.current.commit, currentSha);
+  assert.equal(manual.plugins.candidate.commit, candidateSha);
+});
+
+test('only consumer-trusted default-branch schedule and dispatch runs can write reusable Issue state', () => {
+  const run = { eventName: 'schedule', ref: 'refs/heads/main', sha: currentSha, defaultBranch: 'main' };
+  assert.equal(monitor.canPublishRun(run), true);
+  assert.equal(monitor.canPublishRun({ ...run, eventName: 'workflow_dispatch' }), true);
+  assert.equal(monitor.canPublishRun({ ...run, defaultBranch: 'trunk', ref: 'refs/heads/trunk' }), true);
+  for (const change of [{ eventName: 'push' }, { eventName: 'pull_request' },
+    { ref: 'refs/heads/compat/dsh-v0.3.0-rc.1' }, { ref: 'refs/tags/main' },
+    { sha: undefined }, { sha: 'main' }, { defaultBranch: undefined }]) {
+    assert.equal(monitor.canPublishRun({ ...run, ...change }), false);
+  }
+});
+
+test('the publish command keeps push previews out of the Issue cache even when writes are requested', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-monitor-publish-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = resolve('.github/scripts/upstream-compat.mjs');
+  // ghApi launches Node against this local API fixture; no network or credentials.
+  await writeFile(join(directory, 'api'), `
+    const fs = require('node:fs');
+    const path = process.argv[2], method = process.argv.includes('--method');
+    if (method) {
+      const body = JSON.parse(fs.readFileSync(0, 'utf8'));
+      fs.appendFileSync('writes.jsonl', JSON.stringify({ path, body }) + '\\n');
+      console.log(JSON.stringify({ number: 1, html_url: 'https://github.com/owner/repo/issues/1', ...body }));
+    } else if (path === 'repos/owner/repo') console.log(JSON.stringify({ default_branch: 'main' }));
+    else if (path.startsWith('repos/owner/repo/issues?')) console.log('[]');
+    else process.exit(2);
+  `);
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  await writeFile(join(directory, 'plan.json'), JSON.stringify(plan));
+  for (const [i, c] of [...plan.cases, ...plan.npmCases].entries()) {
+    await writeFile(join(directory, `${i}-result.json`), JSON.stringify(c.probe === 'npm' ? npmPassed(c) : verified(c)));
+  }
+  for (const [eventName, ref, writesExpected] of [
+    ['push', 'refs/heads/main', false],
+    ['workflow_dispatch', 'refs/heads/feature/check', false],
+    ['schedule', 'refs/heads/main', true],
+    ['workflow_dispatch', 'refs/heads/main', true],
+  ]) {
+    await writeFile(join(directory, 'writes.jsonl'), '');
+    const child = spawnSync(process.execPath, [script, 'publish'], { cwd: directory, encoding: 'utf8',
+      env: { ...process.env, GH_BIN: process.execPath, GH_TOKEN: '', COMPAT_OUTPUT_DIR: directory,
+        COMPAT_PUBLISH: 'true', GITHUB_REPOSITORY: 'owner/repo', GITHUB_EVENT_NAME: eventName,
+        GITHUB_REF: ref, GITHUB_SHA: currentSha, GITHUB_RUN_ID: '1', GITHUB_STEP_SUMMARY: '' } });
+    assert.equal(child.status, 0, child.stderr);
+    const writes = await readFile(join(directory, 'writes.jsonl'), 'utf8');
+    assert.equal(writes.length > 0, writesExpected, `${eventName} ${ref}`);
+    const summary = JSON.parse(await readFile(join(directory, 'summary.json'), 'utf8'));
+    assert.equal(summary.published.length > 0, writesExpected);
+    if (!writesExpected) assert.match(await readFile(join(directory, `preview-${BASELINE.version}.md`), 'utf8'), /Published plugin TGZ/);
+  }
+  await writeFile(join(directory, 'writes.jsonl'), '');
+  const mismatch = spawnSync(process.execPath, [script, 'publish'], { cwd: directory, encoding: 'utf8',
+    env: { ...process.env, GH_BIN: process.execPath, GH_TOKEN: '', COMPAT_OUTPUT_DIR: directory,
+      COMPAT_PUBLISH: 'true', GITHUB_REPOSITORY: 'owner/repo', GITHUB_EVENT_NAME: 'schedule',
+      GITHUB_REF: 'refs/heads/main', GITHUB_SHA: candidateSha, GITHUB_RUN_ID: '2', GITHUB_STEP_SUMMARY: '' } });
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /Current plugin does not match the publishing run SHA/);
+  assert.equal(await readFile(join(directory, 'writes.jsonl'), 'utf8'), '');
+});
+
+test('npm verdicts reject wrong identities, missing checks, failed cleanup and disguised timeouts', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  const c = plan.npmCases[0], good = npmPassed(c);
+  assert.equal(normalizeNpmResult(c, good).status, 'needs-review');
+  for (const altered of [
+    { ...good, plugin: plan.plugins.current },
+    { ...good, entrypoint: 'current' },
+    { ...good, isolatedDataRemoved: false },
+    { ...good, dependencyDigest: undefined },
+    { ...good, outcome: { code: 0, timedOut: true } },
+    { ...good, interfaceProbe: { ...good.interfaceProbe, checks: [] } },
+    { ...good, interfaceProbe: { ...good.interfaceProbe, hostVersion: '0.3.0-rc.1' } },
+  ]) assert.equal(normalizeNpmResult(c, altered).status, 'infrastructure-error');
+  const failed = { ...good, status: 'incompatible', stage: 'product', outcome: { code: 1 },
+    interfaceProbe: { ...good.interfaceProbe, passed: false, errors: [
+      { name: 'TeamError', code: 'TEAM_TOOL_CATALOG_UNAVAILABLE', message: 'Missing catalog' }] } };
+  assert.equal(normalizeNpmResult(c, failed).status, 'incompatible');
+  assert.equal(normalizeNpmResult(c, { ...failed, interfaceProbe: { ...failed.interfaceProbe,
+    setupError: { code: 'EPERM', message: 'Fixture denied' } } }).status, 'infrastructure-error');
+});
+
+test('a missing published npm job keeps a fully green Desktop result open', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  applyPlanResults(plan, [...plan.cases.map(verified), ...plan.npmCases.filter(c => c.entrypoint !== 'published').map(npmPassed)],
+    'https://github.com/owner/repo/actions/runs/1');
+  const state = plan.states[BASELINE.version];
+  assert.equal(state.observations['mac-arm64'].status, 'verified');
+  assert.equal(state.entrypoints.published.npm.status, 'infrastructure-error');
+  let next;
+  await publishVersion(async (_path, { body }) => (next = { number: 1, ...body }), 'owner/repo', state, []);
+  assert.equal(next.state, 'open');
+});
+
+test('version closure requires the published build and current main, with each npm receipt bound to its planned inputs', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  applyPlanResults(plan, [...plan.cases.map(verified), ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+  const state = plan.states[BASELINE.version];
+  const publishedState = async value => {
+    let next;
+    await publishVersion(async (_path, { body }) => (next = { number: 1, ...body }), 'owner/repo', value, []);
+    return next.state;
+  };
+  assert.equal(await publishedState(state), 'closed');
+  const brokenCurrent = structuredClone(state);
+  brokenCurrent.entrypoints.current.observations['mac-arm64'].status = 'infrastructure-error';
+  assert.equal(await publishedState(brokenCurrent), 'open');
+  const wrongSha = structuredClone(state);
+  wrongSha.entrypoints.published.npm.plugin.commit = candidateSha;
+  assert.equal(await publishedState(wrongSha), 'open');
+});
+
+test('rc.1 core suites preserve an explicit unverified legacy migration boundary', () => {
+  const c = { ...observation, version: '0.3.0-rc.1', tag: 'dsh-v0.3.0-rc.1',
+    artifact: parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1'), 'mac-arm64') };
+  c.fingerprint = fingerprint(c);
+  assert.equal(suitesFor(c.version).length, 6);
+  assert.equal(suitesFor(BASELINE.version).length, 8);
+  const receipt = verified(c);
+  assert.equal(normalizeResult(c, receipt).status, 'infrastructure-error');
+  const completeCore = { ...receipt, migrationCoverage: migrationCoverageFor(c.version) };
+  const result = normalizeResult(c, completeCore);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.nativeChecksPassed, true);
+  assert.equal(result.migrationCoverage.status, 'not-verified');
+  assert.equal(normalizeResult(c, { ...completeCore,
+    migrationCoverage: { ...completeCore.migrationCoverage, status: 'verified' } }).status, 'infrastructure-error');
+  assert.equal(normalizeResult(c, { ...completeCore, status: 'incompatible', stage: 'native', failureProof: {
+    stage: 'native', suite: 'legacy-changed', sourceHead: receipt.contract.sourceHead,
+    receiptSha256: hash, harnessSha256: hash, assertions: [{ name: 'Error', code: 'HOST_ARCHIVE_CHANGED', message: 'Old package cannot boot here' }],
+  } }).status, 'infrastructure-error');
+});
+
+test('multi-entrypoint source evidence fits an Issue and reads both compressed and historical markers', async () => {
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  applyPlanResults(plan, [...plan.cases.map(verified), ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+  const state = plan.states[BASELINE.version];
+  for (const entry of Object.values(state.entrypoints)) for (const receipt of Object.values(entry.observations)) {
+    receipt.source.changed = Array.from({ length: 800 }, (_, i) => `packages/core/subagent/src/history-file-${i}.ts`);
+  }
+  const body = renderIssue(state);
+  assert.match(body, /dsh-upstream-compat:v2/);
+  assert.ok(body.length < 65536);
+  const normal = plan.states[BASELINE.version];
+  const old = `<!-- dsh-upstream-compat:v1 ${Buffer.from(JSON.stringify({ version: normal.version,
+    expected: normal.expected, observations: normal.observations, controls: normal.controls })).toString('base64')} -->`;
+  for (const issueBody of [body, old]) {
+    const observed = await makePlan({ api: planApi([{ user: { login: 'github-actions[bot]' }, body: issueBody }]),
+      repo: 'owner/repo', feedReader: testFeedReader });
+    assert.equal(observed.states[BASELINE.version].entrypoints.published.plugin.kind, 'release');
+  }
+});
+
+test('only an exact compatibility-branch push selects its upstream tag; explicit manual tag wins', () => {
+  const trigger = { eventName: 'push', ref: 'refs/heads/compat/dsh-v0.3.0-rc.1' };
+  assert.equal(monitor.upstreamTagForTrigger(trigger), 'dsh-v0.3.0-rc.1');
+  assert.equal(monitor.upstreamTagForTrigger({ ...trigger, tag: 'dsh-v0.2.2-rc.5' }), 'dsh-v0.2.2-rc.5');
+  for (const unrelated of [
+    { ...trigger, eventName: 'schedule' },
+    { ...trigger, eventName: 'workflow_dispatch' },
+    { ...trigger, ref: 'refs/heads/main' },
+    { ...trigger, ref: 'refs/heads/feature/windows-upstream-compat' },
+    { ...trigger, ref: 'refs/tags/compat/dsh-v0.3.0-rc.1' },
+  ]) assert.equal(monitor.upstreamTagForTrigger(unrelated), undefined);
+  for (const suffix of ['0.3.0-rc.1/extra', '0.3.0-rc.1?tag=all', 'latest', '0.3.0-rc.1\n']) {
+    assert.throws(() => monitor.upstreamTagForTrigger({ ...trigger, ref: 'refs/heads/compat/dsh-v' + suffix }));
+  }
+});
+
+test('a rc.1 branch push plans only rc.1 plus rc.5 controls even with older releases available', async () => {
+  const sourceApi = planApi();
+  const api = async path => path.startsWith('repos/deepseek-ai/deepseek-harness/releases?')
+    ? ['0.2.2-rc.5', '0.2.3-alpha.2', '0.3.0-rc.1'].map(version => ({ tag_name: 'dsh-v' + version, draft: false }))
+    : sourceApi(path);
+  const tag = monitor.upstreamTagForTrigger({ eventName: 'push', ref: 'refs/heads/compat/dsh-v0.3.0-rc.1' });
+  const plan = await makePlan({ api, repo: 'owner/repo', pluginRef: candidateSha, tag,
+    feedReader: async target => parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1').replaceAll('mac-arm64', target)
+      .replaceAll('.zip', target === 'win-x64' ? '.exe' : '.zip'), target) });
+  assert.deepEqual(Object.keys(plan.states), ['0.3.0-rc.1']);
+  assert.equal(plan.cases.filter(c => !c.control).length, 6);
+  assert.ok(plan.cases.filter(c => !c.control).every(c => c.version === '0.3.0-rc.1'));
+  assert.equal(plan.cases.filter(c => c.control).length, 6);
+  assert.ok(plan.cases.filter(c => c.control).every(c => c.version === '0.2.2-rc.5'));
+  assert.equal(plan.npmCases.length, 3);
+  assert.ok(plan.npmCases.every(c => c.version === '0.3.0-rc.1'));
 });

@@ -6,7 +6,9 @@
 
 **多角色候选能力。** 默认团队支持 1～8 个独立成员：沿用名单中的名字表示修改，新名字表示增员（必须显式给出 provider/model/effort），也可移除成员；全部经同一 inspect→preview→apply 的 revision＋fingerprint 门禁与原生审批保存。六内置角色模板（architect、implementer、reviewer、tester、researcher、designer）携带职责提示词与工具建议；自定义模板与默认模板同表持久化，整表替换走同一次 CAS。未来默认的种子任务经 `seedTasks` 同规则整表替换：要移除仍是种子任务 owner 的成员，须在同一次保存中显式改派或清除该责任（省略 `owner` 即清除，`seedTasks: []` 表示无种子）；未显式调整则保存被拒，不静默删除任何种子。已建团队真实任务不受 seedTasks 影响，仍走原生 task 工具与替换流程。模板 ID 不是成员身份：同一模板可有多个相互独立的成员，各自持有模型、提示词与工具集。模板不含 provider/model，不授予任何权限。已保存成员与显式工具列表保持 exact；仅"全新成员取自内置模板且未提供工具列表"时把模板建议与当前根真实目录取交集，preview 显示最终列表。无 role 字段的旧模板指纹逐字节不变，rc.7 团队继续可读。原生 scripted-provider 验收覆盖真实出厂配置、单成员／四成员启动、显式成员调整和 rc.7 迁移。按[验收记录](docs/ACCEPTANCE.md)核对候选 TGZ 摘要与精确平台回执；草稿 PR 不代表发行。
 
-Windows x64 适配面向已检查的 Harness 0.2.2-rc.5 和当前会话 `/dsh-team` 入口，见 [Windows 安装与 CI 验收](docs/WINDOWS.md)。旧的本地文件绑定入口仍只支持 macOS。
+**Harness 0.3.0-rc.1 源码适配。** 当前源码适配了新版工具注册和实时模型授权接口，并保留已检查的 0.2.2 宿主。已发布的 `0.6.0-rc.1` 资产没有变化，不含这次适配。安装前按[宿主兼容表](docs/HOST-COMPATIBILITY.md)与[验收记录](docs/ACCEPTANCE.md)核对精确源码和包摘要；候选通过不会覆盖发布包的失败结论。兼容巡检不代发版本或更新市场。
+
+已发布 Windows x64 包面向已检查的 Harness 0.2.2-rc.5 和当前会话 `/dsh-team` 入口；本次源码适配另外登记两平台官方 0.3.0-rc.1 归档，安装前须核对候选的实际验收回执。见 [Windows 安装与 CI 验收](docs/WINDOWS.md)。旧的本地文件绑定入口仍只支持 macOS。
 
 ## 下载与安装
 

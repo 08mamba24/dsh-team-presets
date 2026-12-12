@@ -9,17 +9,17 @@ on:
         description: 'Exact upstream tag; empty checks all releases since the reviewed baseline'
         type: string
       plugin_ref:
-        description: 'Exact candidate commit in this repo; empty tests the latest published plugin TGZ'
+        description: 'Optional exact candidate commit; published TGZ and current default branch are always separate checks'
         type: string
       force:
         description: 'Repeat unchanged observations'
         type: boolean
         default: false
   push:
-    branches: [main, feature/windows-upstream-compat]
-    paths: ['.github/scripts/**', '.github/workflows/upstream-compat.yml', 'test/upstream-compat.test.mjs', 'scripts/accept-native-*.mjs', 'scripts/probe-native-team-addressing.mjs', 'scripts/native-admission-check.mjs', 'scripts/native-error.mjs']
+    branches: [main, feature/windows-upstream-compat, 'compat/**']
+    paths: ['.github/scripts/**', '.github/workflows/upstream-compat.yml', 'test/upstream-compat.test.mjs', 'test/native-upstream-interfaces.test.mjs', 'scripts/accept-native-*.mjs', 'scripts/probe-native-team-addressing.mjs', 'scripts/probe-upstream-interfaces.mjs', 'scripts/native-*.mjs']
   pull_request:
-    paths: ['.github/scripts/**', '.github/workflows/upstream-compat.yml', 'test/upstream-compat.test.mjs', 'scripts/accept-native-*.mjs', 'scripts/probe-native-team-addressing.mjs', 'scripts/native-admission-check.mjs', 'scripts/native-error.mjs']
+    paths: ['.github/scripts/**', '.github/workflows/upstream-compat.yml', 'test/upstream-compat.test.mjs', 'test/native-upstream-interfaces.test.mjs', 'scripts/accept-native-*.mjs', 'scripts/probe-native-team-addressing.mjs', 'scripts/probe-upstream-interfaces.mjs', 'scripts/native-*.mjs']
 
 permissions:
   contents: read
@@ -39,8 +39,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - run: node --test test/upstream-compat.test.mjs
+          node-version: '24.22.3'
+      - run: node --test test/upstream-compat.test.mjs test/native-upstream-interfaces.test.mjs
 
   plan:
     if: github.event_name != 'pull_request'
@@ -53,6 +53,8 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
+      npm_matrix: ${{ steps.plan.outputs.npm_matrix }}
+      npm_count: ${{ steps.plan.outputs.npm_count }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,7 +67,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COMPAT_TAG: ${{ inputs.tag }}
-          COMPAT_PLUGIN_REF: ${{ inputs.plugin_ref }}
+          # A compatibility-branch push is already the exact candidate trigger.
+          # Avoid a second manual dispatch of the same candidate matrix.
+          COMPAT_PLUGIN_REF: ${{ inputs.plugin_ref || (github.event_name == 'push' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && github.sha) || '' }}
           COMPAT_FORCE: ${{ inputs.force }}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -76,7 +80,7 @@ jobs:
           retention-days: 90
 
   canary:
-    name: canary (${{ matrix.version }}, ${{ matrix.target }}, ${{ matrix.control && 'baseline' || 'observed' }})
+    name: canary (${{ matrix.entrypoint }}, ${{ matrix.version }}, ${{ matrix.target }}, ${{ matrix.control && 'baseline' || 'observed' }})
     needs: plan
     if: needs.plan.result == 'success' && needs.plan.outputs.count != '0'
     strategy:
@@ -104,13 +108,47 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: compat-result-${{ matrix.version }}-${{ matrix.target }}-${{ matrix.control && 'baseline' || 'observed' }}
+          name: compat-result-${{ matrix.entrypoint }}-${{ matrix.version }}-${{ matrix.target }}-${{ matrix.control && 'baseline' || 'observed' }}
+          path: compat-result/
+          if-no-files-found: error
+          retention-days: 90
+
+  npm:
+    name: npm interfaces (${{ matrix.entrypoint }}, ${{ matrix.version }})
+    needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.npm_count != '0'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.npm_matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.plugin.kind == 'source'
+        with:
+          ref: ${{ matrix.plugin.commit }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Exact npm Host and separate plugin identity
+        run: node .github/scripts/accept-upstream-npm.mjs
+        env:
+          COMPAT_CASE: ${{ toJSON(matrix) }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compat-result-${{ matrix.entrypoint }}-${{ matrix.version }}-npm
           path: compat-result/
           if-no-files-found: error
           retention-days: 90
 
   report:
-    needs: [plan, canary]
+    needs: [plan, canary, npm]
     if: always() && github.event_name != 'pull_request' && needs.plan.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -131,7 +169,7 @@ jobs:
           name: compat-plan
           path: compat-output
       - uses: actions/download-artifact@v4
-        if: needs.plan.outputs.count != '0' && needs.canary.result != 'skipped'
+        if: (needs.plan.outputs.count != '0' && needs.canary.result != 'skipped') || (needs.plan.outputs.npm_count != '0' && needs.npm.result != 'skipped')
         with:
           pattern: compat-result-*
           path: compat-output/results
@@ -139,8 +177,8 @@ jobs:
         run: node .github/scripts/upstream-compat.mjs publish
         env:
           GH_TOKEN: ${{ github.token }}
-          # Feature pushes exercise all reads and workers but publish previews.
-          COMPAT_PUBLISH: ${{ github.ref == 'refs/heads/main' }}
+          # Match the maintenance reader: every push is a preview, including main.
+          COMPAT_PUBLISH: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

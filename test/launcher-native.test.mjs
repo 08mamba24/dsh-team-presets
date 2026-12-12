@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { bindRc5Fixture } from './fixtures/host-contract.mjs';
 import assert from 'node:assert/strict';
 import { observeLauncherMembers, registerLauncherPresets, makeLauncherSpawnCall, parseLauncherSpawnBatch } from '../src/launcher-native.js';
 import { planLauncherMembers } from '../src/launcher-plan.js';
@@ -34,7 +35,7 @@ function observationFixture(rows = [row()]) {
     agent.ctx.tools.resolve = async input => { stats.resolves++; assert.equal(input.agent, agent); assert.equal(input.modelSelection, selected); return toolSet; };
     return { agent, toolSet, selected };
   };
-  return { ctx, agents, stats, makeAgent };
+  return { ctx: bindRc5Fixture(ctx), agents, stats, makeAgent };
 }
 
 test('empty durable catalog is the only absence basis and never enumerates or wakes live agents', async () => {
@@ -219,7 +220,7 @@ test('spawn construction uses only explicit selected values and creates unique n
   const call = makeLauncherSpawnCall(value, { workspace: '/tmp/owned-workspace', prompt: 'A supplied startup request' });
   assert.equal(call.type, 'tool-call'); assert.equal(call.name, 'dsh_team_launcher_spawn');
   assert.match(call.id, /^dsh-team-launcher-[a-f0-9-]{36}$/);
-  assert.deepEqual(JSON.parse(call.arguments), { name: value.name, description: value.description, cwd: '/tmp/owned-workspace',
+  assert.deepEqual(JSON.parse(call.arguments), { name: value.name, description: value.description,
     provider: value.provider, model: value.model, reasoning_effort: 'low', agent_preset: value.agentPreset, prompt: 'A supplied startup request' });
   assert.notEqual(makeLauncherSpawnCall(value, { workspace: '/tmp/owned-workspace', prompt: 'Another request' }).id, call.id);
   for (const bad of [{ ...member(), reasoningEffort: undefined }, { ...member(), agentPreset: undefined }]) {

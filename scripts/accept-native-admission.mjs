@@ -1,7 +1,8 @@
+import { nativeRuntime, pluginHostAdapter } from './native-runtime.mjs';
 /**
  * Isolated native admission acceptance for a physical DSH runtime.
  *
- * Uses AgentPresetRegistry, AgentRegistry, AgentLoop, the native executor and a
+ * Uses AgentPresetRegistry, AgentRegistry, AgentLoop, the native tool runtime and a
  * temporary JSONL Session store. Provider, approval and tool bodies are local
  * fixtures; no Host daemon, account, network model, profile or user Session is used.
  */
@@ -23,23 +24,24 @@ const sourceHead = process.argv[5] ?? 'working-tree';
 const packageUrl = pathToFileURL(join(plugin, 'package.json')).href;
 const require = createRequire(join(runtime, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
+const native = await nativeRuntime(load);
+const hostBinding = await pluginHostAdapter(runtime, plugin);
 
-const [cordis, loaderModule, agentModule, loopModule, sessionModule, projectionModule,
-  promptModule, toolsModule, executorModule, llm, presetModule, persistenceModule] = await Promise.all([
+const [cordis, loaderModule, agentModule, loopModule, projectionModule,
+  promptModule, toolsModule, llm, presetModule, persistenceModule] = await Promise.all([
   load('cordis'), load('cordis-plugin-loader'), load('dsh-agent'), load('dsh-agent-loop'),
-  load('dsh-session'), load('dsh-session-projection'), load('dsh-system-prompt'),
-  load('dsh-tools'), load('dsh-tool-executor-native'), load('dsh-llm'),
+  load('dsh-session-projection'), load('dsh-system-prompt'),
+  load('dsh-tools'), load('dsh-llm'),
   load('dsh-agent-preset-registry'), load('dsh-session-persistence-jsonl'),
 ]);
 const { Context } = cordis;
 const { Loader } = loaderModule;
 const { AgentRegistry } = agentModule;
 const { AgentLoop } = loopModule;
-const { SessionStore } = sessionModule;
+const { SessionStore } = native;
 const { SessionProjectionRegistry } = projectionModule;
 const { SystemPrompt } = promptModule;
 const { ToolsService, defineTool } = toolsModule;
-const { NativeToolExecutor } = executorModule;
 const { AgentPresetRegistry } = presetModule;
 const { startReplacement, readReplacementRecord, transitionReplacement } = await import(
   pathToFileURL(join(plugin, 'src/member-replacement.js')).href);
@@ -68,6 +70,7 @@ const storageRoot = await mkdtemp(join(tmpdir(), 'dsh-native-admission-'));
 
 async function boot() {
   const rootContext = new Context();
+  hostBinding?.bind(rootContext);
   const ctx = rootContext.extend({ baseUrl: packageUrl });
   const stats = { prepare: 0, stream: 0, approval: 0, bodies: {}, agentErrors: [] };
   const reset = () => {
@@ -96,13 +99,14 @@ async function boot() {
     stats.approval++;
     return 'allowed-once';
   } });
+  await native.installSessionData(ctx);
   await ctx.plugin(SessionStore);
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(persistenceModule.default ?? persistenceModule, { root: storageRoot, compression: 'none' });
   await ctx.plugin(AgentRegistry);
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false });
   await ctx.plugin(ToolsService);
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx));
+  native.installTools(ctx);
   const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] };
   for (const name of ['write', 'team_task_get', 'send_message']) {
     ctx.tools.register(defineTool({ name, description: `Isolated native admission fixture: ${name}`,
@@ -112,7 +116,7 @@ async function boot() {
       } }));
   }
   ctx.on('agent/error', ({ error }) => { stats.agentErrors.push(describeError(error)); });
-  const loop = ctx.plugin(AgentLoop, { agents: [] });
+  const loop = ctx.plugin(AgentLoop, native.ToolStep ? {} : { agents: [] });
   await loop;
   await ctx.plugin(AgentPresetRegistry, { default: ROLE_PRESET });
   return { rootContext, ctx, loop, stats, reset };
@@ -157,10 +161,9 @@ async function drive(handle, marker) {
 let callOrdinal = 0;
 async function call(env, handle, name, args = {}) {
   const signal = new AbortController().signal;
-  const toolSet = await env.ctx.tools.resolve({ agent: handle.agent,
-    modelSelection: { provider: 'isolated-fixture', model: 'no-network' }, signal });
+  const toolSet = await native.capture(env.ctx.tools, handle.agent, { provider: 'isolated-fixture', model: 'no-network' }, signal);
   try {
-    const batch = await env.ctx.tools.execute({ agent: handle.agent, signal, toolSet,
+    const batch = await env.ctx.tools.execute({ agent: handle.agent, signal, ...toolSet.input,
       calls: [{ type: 'tool-call', id: `native-admission-${++callOrdinal}`, name,
         arguments: JSON.stringify(args) }] });
     return batch.results[0].result;
@@ -216,7 +219,7 @@ try {
     }) });
     const standbyWrite = await call(env, candidate, 'write');
     await drive(candidate, 'STANDBY_CANDIDATE_READ_AND_ACK_ONLY');
-    const candidateSchemas = env.ctx.tools.schemas(candidate.agent).map(tool => tool.name).sort();
+    const candidateSchemas = native.declarations(env.ctx.tools, candidate.agent).map(tool => tool.name).sort();
     check('real-preset-born-standby-has-bounded-transport-before-child-binding', taskRead.isError !== true
       && foreignRead.isError === true && ack.isError !== true && wrongAck.isError === true && standbyWrite.isError === true
       && env.stats.bodies.team_task_get === 1 && env.stats.bodies.send_message === 1
@@ -270,7 +273,7 @@ try {
 const report = {
   sourceHead, plugin, runtime, node: process.versions.node, sourceHashes: hashes,
   checks, setupError, passed: setupError === undefined && checks.length === 5 && checks.every(item => item.passed),
-  boundary: 'Physical rc.5 Cordis Loader, AgentPresetRegistry composition, AgentRegistry, AgentLoop, native executor and temporary JSONL cold resume. Provider, approval and tool bodies are isolated local fixtures. No Host daemon, network provider, account, daily profile or user Session.',
+  boundary: 'Physical Cordis Loader, AgentPresetRegistry composition, AgentRegistry, AgentLoop, native tool runtime and temporary JSONL cold resume. Provider, approval and tool bodies are isolated local fixtures. No Host daemon, network provider, account, daily profile or user Session.',
 };
 await writeFile(receipt, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
 process.stdout.write(JSON.stringify({ receipt, passed: report.passed, setupError,
