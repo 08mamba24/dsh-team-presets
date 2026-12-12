@@ -149,9 +149,15 @@ result at `infrastructure-error`.
 The reporter validates `migrationCoverage` against both installer, executable
 and app.asar identities and the installed TGZ. Each scenario records the old
 package digest, data and handoff digests, counts, harness and both phase receipt
-digests. Each phase receipt must be distinct from the core receipts. The rc.6
-scenarios use the replacement harness digest and rc.7 uses the multi-role
-harness digest. The seed installer, executable and archive must match the
+digests. Each Host must supply separate core suite receipts. Neither migration
+phase may reuse a suite or classification receipt from either Host in the pair,
+including the rc.5 legacy probes. Identical addressing or classification
+results on different Hosts are valid. The rc.6 scenarios use the replacement
+harness and rc.7 uses the multi-role harness. Their digests must also match
+the corresponding scripts recorded by the control. These rules apply to both
+successful upgrades and assertion failures.
+
+The seed installer, executable and archive must match the
 separate rc.5 control for the same entrypoint and platform. The control and the
 upgrade must also use identical TGZ bytes. The reporter checks those identities
 when collecting results and again before closing an Issue.

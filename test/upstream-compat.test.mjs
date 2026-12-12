@@ -806,11 +806,13 @@ async function migrated(c) {
   const h = i => i.toString(16).padStart(64, '0');
   const r = { ...verified(c), stage: 'complete', nativeChecksPassed: true,
     archiveSha256: host[c.version], executableSha256: h(c.control ? 21 : 20) };
-  if (c.control) return r;
   for (const [i, suite] of r.suites.entries()) {
-    suite.receiptSha256 = h(i + 30);
-    if (suite.name === 'multi-role' || suite.name === 'replacement') suite.harnessSha256 = h(i + 40);
+    // Identical addressing and classification receipts across Hosts are legitimate.
+    suite.receiptSha256 = h(i + (c.control && suite.name !== 'addressing' ? 60 : 30));
+    if (suite.name === 'multi-role') suite.harnessSha256 = h(44);
+    if (suite.name === 'replacement' || suite.name.startsWith('legacy-')) suite.harnessSha256 = h(45);
   }
+  if (c.control) return r;
   const suites = ['rc6-changed', 'rc6-unchanged', 'rc7-multi-role'];
   r.migrationCoverage = { status: 'verified', suites, sourceHead: r.contract.sourceHead,
     seed: { version: BASELINE.version, archiveSha256: host[BASELINE.version],
@@ -871,7 +873,10 @@ test('only verified migrations on published and current can close rc.1, even whe
   assert.equal(await issueState(), 'closed');
   for (const lane of ['published', 'current']) {
     const observation = state.entrypoints[lane].observations['win-x64'];
+    const baseline = state.entrypoints[lane].controls['win-x64'];
     for (const tamper of [
+      r => { r.migrationCoverage.scenarios[2].upgradeReceiptSha256 = baseline.suites.at(-1).receiptSha256; },
+      r => { r.suites[0].receiptSha256 = r.suites[1].receiptSha256; },
       r => { r.migrationCoverage.seed.executableSha256 = hash; },
       r => { r.migrationCoverage.scenarios[2].upgradeReceiptSha256 = r.suites.find(s => s.name === 'multi-role').receiptSha256; },
       r => { r.migrationCoverage.scenarios[2].seedReceiptSha256 = r.suites.find(s => s.name === 'replacement').receiptSha256; },
@@ -915,5 +920,66 @@ test('seed identities must match the actual same-lane baseline before summarizin
     assert.equal(entries.current.observations['win-x64'].status, fail ? 'incompatible' : 'needs-review');
     assert.equal(entries.published.observations['mac-arm64'].status, fail ? 'incompatible' : 'verified');
     assert.equal(entries.candidate.observations['mac-arm64'].status, fail ? 'incompatible' : 'needs-review');
+  }
+});
+
+test('the migration pair rejects borrowed receipts and mismatched harnesses for successes and failures', async () => {
+  const plan = await migrationPlan();
+  const isCurrent = r => r.entrypoint === 'current' && r.target === 'mac-arm64';
+  const fixture = await Promise.all(plan.cases.map(migrated));
+  const failed = await migrationFailure(plan.cases.find(c => isCurrent(c) && !c.control));
+  const suite = (r, name) => r.suites.find(s => s.name === name);
+  for (const fail of [false, true]) {
+    for (const mutate of [
+      (r, b, m) => { m.seedReceiptSha256 = suite(b, 'legacy-changed').receiptSha256; },
+      (r, b, m) => { m.upgradeReceiptSha256 = suite(b, 'multi-role').receiptSha256; },
+      (r, b, m) => {
+        const check = b.classificationChecks.find(s => s.actual !== 'incompatible');
+        m.seedReceiptSha256 = check.receiptSha256 = 'f'.repeat(64);
+      },
+      r => { r.suites[0].receiptSha256 = r.suites[1].receiptSha256; },
+      (r, b) => { b.suites[0].receiptSha256 = b.suites[1].receiptSha256; },
+      (r, b) => { suite(b, 'multi-role').harnessSha256 = hash; },
+      (r, b) => { suite(b, 'replacement').harnessSha256 = hash; },
+      (r, b) => { suite(b, 'legacy-unchanged').harnessSha256 = hash; },
+    ]) {
+      const raw = structuredClone(fixture);
+      const b = raw.find(r => isCurrent(r) && r.control);
+      const r = raw.find(r => isCurrent(r) && !r.control);
+      if (fail) {
+        delete r.migrationCoverage;
+        Object.assign(r, structuredClone(failed));
+      }
+      const scenario = fail ? r.failureProof.migration : r.migrationCoverage.scenarios[2];
+      mutate(r, b, scenario);
+      if (fail) r.failureProof.receiptSha256 = scenario.upgradeReceiptSha256;
+      const run = structuredClone(plan);
+      applyPlanResults(run, [...raw, ...run.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+      const entries = run.states['0.3.0-rc.1'].entrypoints;
+      assert.equal(entries.current.observations['mac-arm64'].status, 'infrastructure-error', mutate.toString());
+      assert.equal(entries.current.observations['win-x64'].status, 'needs-review');
+      assert.equal(entries.published.observations['mac-arm64'].status, 'verified');
+    }
+  }
+});
+
+test('a failed control has its own receipt outside suites and does not suppress independent migration evidence', async () => {
+  const plan = await migrationPlan();
+  const fixture = await Promise.all(plan.cases.map(migrated));
+  const isCurrent = r => r.entrypoint === 'current' && r.target === 'mac-arm64';
+  const control = fixture.find(r => isCurrent(r) && r.control);
+  const { name, sourceHead, receiptSha256, harnessSha256 } = control.suites.pop();
+  Object.assign(control, { status: 'incompatible', stage: 'native',
+    failureProof: { stage: 'native', suite: name, sourceHead, receiptSha256, harnessSha256,
+      assertions: [{ code: 'ERR_ASSERTION', message: 'Control assertion' }] } });
+  for (const reuse of [false, true]) {
+    const raw = structuredClone(fixture);
+    const observed = raw.find(r => isCurrent(r) && !r.control);
+    if (reuse) observed.migrationCoverage.scenarios[2].seedReceiptSha256 = receiptSha256;
+    const run = structuredClone(plan);
+    applyPlanResults(run, [...raw, ...run.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+    const entry = run.states['0.3.0-rc.1'].entrypoints.current;
+    assert.equal(entry.controls['mac-arm64'].status, 'incompatible');
+    assert.equal(entry.observations['mac-arm64'].status, reuse ? 'infrastructure-error' : 'needs-review');
   }
 });
