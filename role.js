@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { fail } from './src/config.js';
+import { hostAdapter } from './src/host-adapter.js';
 
 export const name = 'dsh-live-implementer-role';
 export const inject = ['systemPrompt', 'tools'];
@@ -19,13 +20,14 @@ export async function apply(ctx, config) {
     });
     const controller = new AbortController();
     agent.ctx.effect(() => () => controller.abort());
-    const toolSet = await tools.resolve({ agent, modelSelection: agent.model.current(), signal: controller.signal });
+    const adapter = hostAdapter(ctx);
+    const toolSet = await adapter.capture(agent.ctx, agent, agent.model.current(), controller.signal);
     try {
-      const names = [...toolSet.view(agent).keys()];
+      const names = [...toolSet.names];
       if (names.length !== 1 || names[0] !== 'dsh_live_echo') fail('ROLE_TOOL_LEAK');
       const execute = async (name, args) => {
         const id = `dsh-role-${randomUUID()}`;
-        const batch = await tools.execute({ agent, signal: controller.signal, toolSet,
+        const batch = await adapter.execute(agent.ctx, toolSet, { agent, signal: controller.signal,
           calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args) }] });
         if (batch.results?.length !== 1 || batch.results[0].callId !== id || batch.additionalContexts?.length !== 0 || batch.concluded !== false) fail('ROLE_AUDIT_FAILED');
         return batch.results[0].result;

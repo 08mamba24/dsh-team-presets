@@ -276,6 +276,10 @@ async function accept(paths) {
     const hostVersion = hostVersionForArchive(archiveSha256, 'win32');
     assert.ok(hostVersion, 'unreviewed Windows app.asar');
     report.host = { version: hostVersion, archiveSha256, electron: process.versions.electron, node: process.versions.node };
+    const legacyCompatible = hostVersion === '0.2.2-rc.5';
+    report.migrationCoverage = { status: 'not-verified', reason: legacyCompatible
+      ? 'Legacy migration checks have not completed.'
+      : 'No cross-version persisted seed was executed; unchanged published legacy packages do not admit this Host.' };
     report.plugin = { name: PACKAGE, tgzSha256: await sha256(paths.tgz) };
     const hostRequire = createRequire(join(paths.runtime, 'package.json'));
     const load = name => import(pathToFileURL(hostRequire.resolve(name)).href);
@@ -283,7 +287,7 @@ async function accept(paths) {
     const { PROFILE_TEMPLATES } = await load('@deepseek-ai/dsh-official-bundles');
     initProfile(paths.profile, PROFILE_TEMPLATES.web.bundles);
     report.checks.push({ name: 'official-profile-initialization', passed: true });
-    if (paths.previousTgz) {
+    if (paths.previousTgz && legacyCompatible) {
       await runCli('install-previous-tgz', ['add', `file:${paths.previousTgz}`, '--offline', '--ignore-scripts']);
       const oldPackage = JSON.parse(await readFile(join(paths.profile, 'node_modules', PACKAGE, 'package.json'), 'utf8'));
       report.previousVersion = oldPackage.version;
@@ -314,15 +318,19 @@ async function accept(paths) {
     await runNativeAcceptance(installedRoot, 'accept-native-replacement-store.mjs', 'native-replacement-store.json');
     await runNativeAcceptance(installedRoot, 'probe-native-team-addressing.mjs', 'native-team-addressing.json');
     await runNativeAcceptance(installedRoot, 'accept-native-replacement.mjs', 'native-replacement.json');
-    assert.ok(paths.multiRoleLegacyPlugin, 'published rc.7 migration fixture is required');
-    const multiRoleLegacy = JSON.parse(await readFile(join(paths.multiRoleLegacyPlugin, 'package.json'), 'utf8'));
-    assert.equal(multiRoleLegacy.name, PACKAGE); assert.equal(multiRoleLegacy.version, '0.5.0-rc.7');
-    await runNativeAcceptance(installedRoot, 'accept-native-multi-role.mjs', 'native-multi-role.json', [paths.multiRoleLegacyPlugin]);
-    if (paths.legacyPlugin) {
+    if (legacyCompatible) {
+      assert.ok(paths.multiRoleLegacyPlugin, 'published rc.7 migration fixture is required');
+      const multiRoleLegacy = JSON.parse(await readFile(join(paths.multiRoleLegacyPlugin, 'package.json'), 'utf8'));
+      assert.equal(multiRoleLegacy.name, PACKAGE); assert.equal(multiRoleLegacy.version, '0.5.0-rc.7');
+    }
+    await runNativeAcceptance(installedRoot, 'accept-native-multi-role.mjs', 'native-multi-role.json',
+      legacyCompatible ? [paths.multiRoleLegacyPlugin] : []);
+    if (paths.legacyPlugin && legacyCompatible) {
       const legacy = JSON.parse(await readFile(join(paths.legacyPlugin, 'package.json'), 'utf8'));
       assert.equal(legacy.name, PACKAGE); assert.equal(legacy.version, '0.5.0-rc.6');
       await runNativeAcceptance(installedRoot, 'accept-native-replacement.mjs', 'native-replacement-legacy.json', [paths.legacyPlugin]);
       await runNativeAcceptance(installedRoot, 'accept-native-replacement.mjs', 'native-replacement-legacy-unchanged.json', [paths.legacyPlugin, 'unchanged']);
+      report.migrationCoverage = { status: 'passed', hostVersion };
     }
 
     let host = await startHost('host-installed');

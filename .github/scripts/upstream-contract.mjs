@@ -8,7 +8,40 @@ export const CONTRACT_EXPORTS = {
   'dsh-tool-executor-native': ['NativeToolExecutor'],
   'dsh-app-boot': ['initProfile'],
 };
-export const SUITE_NAMES = ['admission', 'store', 'addressing', 'replacement', 'legacy-changed', 'legacy-unchanged'];
+
+// Registry and persisted Session data shipped in separate upstream changes.
+// Keep the original contract for reviewed rc.2/rc.5 and alpha.2 controls.
+export function contractExportsFor(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|rc)\.(\d+))?$/.exec(version ?? '');
+  if (!match) throw new Error('Unrecognized Harness version for native export contract');
+  const [, major, minor, patch, prerelease, ordinal] = match;
+  const after023 = Number(major) > 0 || Number(minor) > 2 || Number(minor) === 2 && Number(patch) > 3;
+  const at023 = Number(major) === 0 && Number(minor) === 2 && Number(patch) === 3;
+  const reaches = n => after023 || at023 && (prerelease !== 'alpha' || Number(ordinal) >= n);
+  const contract = structuredClone(CONTRACT_EXPORTS);
+  if (reaches(3)) {
+    delete contract['dsh-tool-executor-native'];
+    contract['dsh-tool-registry-native'] = ['NativeToolRegistry'];
+    contract['dsh-tools/pipeline'] = ['ToolStep'];
+  }
+  if (reaches(4)) {
+    contract['dsh-session-store'] = ['SessionStore'];
+    contract['dsh-session-data-persisted'] = ['PersistedSessionDataService'];
+  }
+  return contract;
+}
+
+export const NPM_CHECKS = ['plugin-entries', 'role-tool-catalog', 'native-member-list'];
+export const SUITE_NAMES = ['admission', 'store', 'addressing', 'role-tools', 'multi-role', 'replacement', 'legacy-changed', 'legacy-unchanged'];
+export const LEGACY_MIGRATION_SUITES = ['legacy-changed', 'legacy-unchanged'];
+export function suitesFor(version) {
+  return version === '0.2.2-rc.5' ? SUITE_NAMES : SUITE_NAMES.filter(name => !LEGACY_MIGRATION_SUITES.includes(name));
+}
+export function migrationCoverageFor(version) {
+  return version === '0.2.2-rc.5' ? { status: 'verified', suites: LEGACY_MIGRATION_SUITES }
+    : { status: 'not-verified', suites: LEGACY_MIGRATION_SUITES,
+      reason: 'Cross-version persisted legacy seed was not executed; old plugin packages cannot bootstrap on this Host' };
+}
 export const CLASSIFICATION_PROBES = [
   ['early-addressing-assertion', '--assertion-failure', 'incompatible'],
   ['addressing-setup', '--setup-failure', 'infrastructure-error'],

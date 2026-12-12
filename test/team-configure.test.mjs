@@ -1,3 +1,4 @@
+import { bindRc5Fixture } from './fixtures/host-contract.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -17,6 +18,7 @@ async function fixture(t, options = {}) {
     'plugin_manager', 'workflow', 'ralph', 'subagent_fork']
     .map(name => [name, { name, description: `Registered ${name}` }]));
   let revision = 3, template = structuredClone(base), approvals = 0, customs = null;
+  let authorizedRoutes = [{ provider: 'codeagent', model: 'build-model' }];
   const controller = new AbortController();
   const root = { id: 'root', session: { id: 'root', header: {} } };
   const ctx = {
@@ -37,7 +39,7 @@ async function fixture(t, options = {}) {
         if (options.writeUnconfirmed) throw new Error('readback unavailable');
       },
     },
-    sessionProjections: { stateOf() { return [{ provider: 'codeagent', model: 'build-model' }]; } },
+    sessionProjections: { stateOf() { return authorizedRoutes; } },
     llm: {
       listProviders() { return [{ id: 'codeagent', name: 'Configured provider' }]; },
       async listModels(provider) { assert.equal(provider, 'codeagent'); return [{ id: 'build-model', name: 'Builder' }]; },
@@ -52,9 +54,9 @@ async function fixture(t, options = {}) {
     assertRoot(agent) { if (agent !== root) throw Object.assign(new Error('root only'), { code: 'WRONG_AGENT' }); },
     hasBinding: () => options.bound ?? false,
   };
-  await applyTeamConfigurator(ctx, launcher, {
+  await applyTeamConfigurator(bindRc5Fixture(ctx), launcher, {
     defineTool: x => x,
-    async approveEscalation() { approvals++; if (options.denied) throw Object.assign(new Error('denied'), { code: 'APPROVAL_DENIED' }); if (options.concurrent) revision++; if (options.cancelled) controller.abort(); if (options.removeOnApproval) registered.delete(options.removeOnApproval); },
+    async approveEscalation() { approvals++; if (options.denied) throw Object.assign(new Error('denied'), { code: 'APPROVAL_DENIED' }); if (options.concurrent) revision++; if (options.cancelled) controller.abort(); if (options.removeOnApproval) registered.delete(options.removeOnApproval); if (options.revokeOnApproval) authorizedRoutes = []; },
   });
   const configured = tools.get('dsh_team_configure');
   const invoke = async (args, agent = root) => JSON.parse(await configured.execute(args,
@@ -91,6 +93,19 @@ test('preview validates selected provider/model/effort without granting authoriz
   assert.deepEqual(f.metadata.map(x => x.reasoningEffort), ['max', 'high']);
   assert.deepEqual(result.currentSessionAuthorization.map(x => x.authorized), [true, false]);
   assert.equal(f.writes.length, 0); assert.equal(f.approvals, 0);
+});
+
+test('apply reports live route revocation during approval without granting the saved defaults authority', async t => {
+  const f = await fixture(t, { revokeOnApproval: true });
+  const preview = await f.invoke({ action: 'preview', expectedRevision: 3, members: changes });
+  assert.deepEqual(preview.currentSessionAuthorization.map(x => x.authorized), [true, false]);
+  const result = await f.invoke({ action: 'apply', expectedRevision: 3,
+    expectedFingerprint: preview.fingerprint, members: changes });
+  assert.equal(result.ok, true);
+  assert.equal(result.persisted, true);
+  assert.deepEqual(result.currentSessionAuthorization.map(x => x.authorized), [false, false]);
+  assert.equal(result.currentSessionNeedsNewRoot, true);
+  assert.equal(f.writes.length, 1);
 });
 
 test('apply persists the previewed template through native settings CAS and preserves tools/tasks', async t => {

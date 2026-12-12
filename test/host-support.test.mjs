@@ -17,6 +17,8 @@ const windowsApps = [
 const macRc2 = '1535941c163698d68a0cf45dd06e1ce1a18a308108d9b84076074f35a6e9c39d';
 const macRc5 = '6f019878f523428f452957dbaad601c6468051df4093eda8af751ec65226f88e';
 const windowsRc5 = '5ec8acd9e72b93b6680c953c1be44a729fd3a5170e472e8025690a1713d20f69';
+const mac030Rc1 = 'a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff';
+const windows030Rc1 = 'a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1';
 const control = '@deepseek-ai/dsh-tool-subagent-control';
 
 test('Windows locates app.asar beside the running per-user or Program Files installation', () => {
@@ -52,8 +54,11 @@ test('archive admission binds the exact reviewed version and operating system to
   assert.equal(hostVersionForArchive(macRc2, 'darwin'), '0.2.2-rc.2');
   assert.equal(hostVersionForArchive(macRc5, 'darwin'), '0.2.2-rc.5');
   assert.equal(hostVersionForArchive(windowsRc5, 'win32'), '0.2.2-rc.5');
-  for (const digest of [macRc2, macRc5]) assert.equal(hostVersionForArchive(digest, 'win32'), undefined);
+  assert.equal(hostVersionForArchive(mac030Rc1, 'darwin'), '0.3.0-rc.1');
+  assert.equal(hostVersionForArchive(windows030Rc1, 'win32'), '0.3.0-rc.1');
+  for (const digest of [macRc2, macRc5, mac030Rc1]) assert.equal(hostVersionForArchive(digest, 'win32'), undefined);
   assert.equal(hostVersionForArchive(windowsRc5, 'darwin'), undefined);
+  assert.equal(hostVersionForArchive(windows030Rc1, 'darwin'), undefined);
   for (const platform of ['darwin', 'win32', 'linux']) assert.equal(hostVersionForArchive('0'.repeat(64), platform), undefined);
 });
 

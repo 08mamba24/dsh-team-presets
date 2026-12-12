@@ -4,16 +4,22 @@ import { createRequire } from 'node:module';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
-import { CONTRACT_EXPORTS } from './upstream-contract.mjs';
+import { contractExportsFor } from './upstream-contract.mjs';
 import { describeNativeError } from '../../scripts/native-error.mjs';
 
 const [runtime, destination, profile, sourceHead] = process.argv.slice(2);
 const require = createRequire(join(runtime, 'package.json'));
 const result = { passed: true, sourceHead, packages: [], errors: [] };
-for (const [short, exports] of Object.entries(CONTRACT_EXPORTS)) {
+let contracts = {};
+try {
+  const metadata = JSON.parse(await readFile(require.resolve('@deepseek-ai/dsh-tools/package.json'), 'utf8'));
+  contracts = contractExportsFor(metadata.version);
+} catch (error) { result.passed = false; result.setupError = describeNativeError(error); }
+for (const [short, exports] of Object.entries(contracts)) {
   const name = '@deepseek-ai/' + short;
   try {
-    const metadata = JSON.parse(await readFile(require.resolve(name + '/package.json'), 'utf8'));
+    const packageName = '@deepseek-ai/' + short.split('/')[0];
+    const metadata = JSON.parse(await readFile(require.resolve(packageName + '/package.json'), 'utf8'));
     const module = await import(pathToFileURL(require.resolve(name)).href);
     const missing = exports.filter(key => typeof module[key] !== 'function');
     if (missing.length) throw new Error('Missing public exports: ' + missing.join(', '));

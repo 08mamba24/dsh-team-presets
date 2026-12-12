@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { quietReplacementTree, maintainReplacementTree } from '../src/replacement-native.js';
 import { apply } from '../launcher-role.js';
 import * as replacement from '../src/member-replacement.js';
+import { bindRc5Fixture } from './fixtures/host-contract.mjs';
 
 const ROOT = 'session-10000000-0000-4000-8000-000000000001';
 const OLD = 'session-10000000-0000-4000-8000-000000000002';
@@ -54,6 +55,7 @@ test('an activating candidate loses business eligibility when a transferred term
     systemPrompt: { section: () => () => {} },
     on: (event, callback) => { hooks.push({ event, callback }); return () => {}; },
   };
+  bindRc5Fixture(ctx);
   const started = replacement.startReplacement(replacement.readReplacementRecord(undefined), {
     role: 'implementer', oldChildId: OLD, handoffDigest: 'b'.repeat(64),
     taskRefs: [{ taskId: 'task-1', revision: 1 }], instanceName: 'implementer-r1',

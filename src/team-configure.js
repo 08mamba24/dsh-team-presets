@@ -1,3 +1,4 @@
+import { readAuthorizedRoutes } from './host-adapter.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -143,7 +144,7 @@ export async function applyTeamConfigurator(ctx, launcher, nativeConfiguration, 
   const { defineTool, approveEscalation } = nativeConfiguration ?? {};
   if (typeof ctx.settings?.describe !== 'function' || typeof ctx.settings?.update !== 'function'
     || typeof ctx.skills?.register !== 'function' || typeof ctx.sandboxPolicy?.resolve !== 'function'
-    || typeof ctx.tools?.definitions !== 'function'
+    || typeof ctx.tools?.register !== 'function'
     || typeof defineTool !== 'function' || typeof approveEscalation !== 'function') fail('CONFIGURATION_SERVICES_UNAVAILABLE');
   const library = options.roleTemplates && typeof options.roleTemplates.listRoleTemplates === 'function'
     && typeof options.roleTemplates.resolveRoleTemplate === 'function'
@@ -165,7 +166,7 @@ export async function applyTeamConfigurator(ctx, launcher, nativeConfiguration, 
     return { revision: row.revision, template, customs };
   };
   const authorization = (agent, template) => {
-    const policy = ctx.sessionProjections.stateOf(agent.session, 'subagentModelSelectionPolicy');
+    const policy = readAuthorizedRoutes(ctx, agent.session);
     return template.members.map(member => ({ name: member.name, provider: member.provider, model: member.model,
       authorized: Array.isArray(policy) && policy.some(route => route.provider === member.provider && route.model === member.model) }));
   };
@@ -236,7 +237,7 @@ export async function applyTeamConfigurator(ctx, launcher, nativeConfiguration, 
             roleTemplatesAvailable: library !== null, ...(catalog === null ? {} : { templates: catalog }),
             currentModel: current && { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort },
             providers: ctx.llm.listProviders().map(provider => ({ id: provider.id, name: provider.name })),
-            authorizedRoutes: ctx.sessionProjections.stateOf(exec.agent.session, 'subagentModelSelectionPolicy') ?? [],
+            authorizedRoutes: readAuthorizedRoutes(ctx, exec.agent.session) ?? [],
             currentSessionAlreadyBound: launcher.hasBinding(exec.agent.id),
             scope: 'profile defaults for roots not yet bound', existingMembersChanged: false });
         }
@@ -279,11 +280,11 @@ export async function applyTeamConfigurator(ctx, launcher, nativeConfiguration, 
         if (snapshot(exec.agent).revision !== before.revision) fail('SETTINGS_CONFLICT');
         checkTools();
         const currentSessionAuthorization = authorization(exec.agent, next);
-        const needsNewRoot = () => launcher.hasBinding(exec.agent.id) || currentSessionAuthorization.some(row => !row.authorized);
+        const needsNewRoot = routes => launcher.hasBinding(exec.agent.id) || routes.some(row => !row.authorized);
         const result = { ok: true, revision: before.revision, fingerprint: nextFingerprint,
           template: next, customTemplates: customs, metadataValidated,
           currentSessionAuthorization,
-          currentSessionNeedsNewRoot: needsNewRoot(),
+          currentSessionNeedsNewRoot: needsNewRoot(currentSessionAuthorization),
           existingMembersChanged: false, inferenceCalls: 0 };
         if (args.action === 'preview') return JSON.stringify({ ...result, persisted: false });
         const policy = ctx.sandboxPolicy.resolve({ session: exec.agent.session });
@@ -298,8 +299,10 @@ export async function applyTeamConfigurator(ctx, launcher, nativeConfiguration, 
         await ctx.settings.update(NS, { template: next, customRoleTemplates: customs }, before.revision);
         const after = snapshot(exec.agent);
         if (configureFingerprint(after.template, after.customs) !== nextFingerprint) fail('CONFIGURATION_READBACK_CHANGED');
+        const liveAuthorization = authorization(exec.agent, next);
         return JSON.stringify({ ...result, revision: after.revision, persisted: true,
-          currentSessionNeedsNewRoot: needsNewRoot() });
+          currentSessionAuthorization: liveAuthorization,
+          currentSessionNeedsNewRoot: needsNewRoot(liveAuthorization) });
       } catch (error) {
         const uncertain = writeAttempted && errorCode(error) !== 'SETTINGS_CONFLICT';
         return JSON.stringify({ ok: false,

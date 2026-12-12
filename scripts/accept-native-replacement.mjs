@@ -1,3 +1,4 @@
+import { nativeRuntime, nativeAgentRows, setNativeRoutes } from './native-runtime.mjs';
 /** Official Web profile replacement with a local scripted provider and temporary data. */
 import assert from 'node:assert/strict';
 import { describeNativeError } from './native-error.mjs';
@@ -77,6 +78,7 @@ if (process.env.DSH_REPLACEMENT_ACCEPT_LAB === undefined) {
 }
 const require = createRequire(join(runtime, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
+const native = await nativeRuntime(load);
 const [boot, { PROFILE_TEMPLATES }, { runProfile }, { createLaunchEnvironmentSnapshot },
   { defineTool }, { scopeOf }] = await Promise.all([
   load('dsh-app-boot'), load('dsh-official-bundles'), load('dsh/profile-boot'),
@@ -197,9 +199,13 @@ async function startFixture(resumeRoot = false, legacy = false) {
     }
     return Reflect.apply(nativeGetTask, this, [caller, id]);
   };
-  const nativeStateOf = ctx.sessionProjections.stateOf.bind(ctx.sessionProjections);
-  ctx.sessionProjections.stateOf = (session, key) => key === 'subagentModelSelectionPolicy'
-    ? [{ provider: route.provider, model: route.model }] : nativeStateOf(session, key);
+  const allowed = [{ provider: route.provider, model: route.model }];
+  if (native.ToolStep) await setNativeRoutes(ctx, allowed);
+  else {
+    const nativeStateOf = ctx.sessionProjections.stateOf.bind(ctx.sessionProjections);
+    ctx.sessionProjections.stateOf = (session, key) => key === 'subagentModelSelectionPolicy'
+      ? allowed : nativeStateOf(session, key);
+  }
   ctx.tools.register(defineTool({ name: 'replacement_probe_write', description: 'Write one file in the isolated acceptance workspace.',
     parameters: { content: { type: 'string', required: true } },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
@@ -236,10 +242,10 @@ async function stopFixture() {
 
 async function invokeRootTool(name, args) {
   await rootHandle.agent.whenIdle();
-  const toolSet = await ctx.tools.resolve({ agent: rootHandle.agent, modelSelection: route, signal });
+  const toolSet = await native.capture(ctx.tools, rootHandle.agent, route, signal);
   try {
     // An Agent tool already owns the root phase. It cannot acquire root maintenance.
-    const batch = await rootHandle.agent.runMaintenance(() => ctx.tools.execute({ agent: rootHandle.agent, signal, toolSet,
+    const batch = await rootHandle.agent.runMaintenance(() => ctx.tools.execute({ agent: rootHandle.agent, signal, ...toolSet.input,
       calls: [{ type: 'tool-call', id: 'root-call-' + randomUUID(), name, arguments: JSON.stringify(args) }] }));
     return batch.results[0].result;
   } finally { toolSet.dispose(); }
@@ -254,8 +260,8 @@ async function invokeReplacement(args) {
 async function assertNativeAddressing(childId, label) {
   const listed = await invokeRootTool('list_agents', {});
   assert.equal(listed.isError, false, JSON.stringify(listed));
-  assert.equal(listed.value.filter(member => member.name === 'implementer').length, 1);
-  assert.equal(listed.value.some(member => /^implementer-r\d+(?:\/|$)/.test(member.name)), false);
+  assert.equal(nativeAgentRows(listed.value).filter(member => member.name === 'implementer').length, 1);
+  assert.equal(nativeAgentRows(listed.value).some(member => /^implementer-r\d+(?:\/|$)/.test(member.name)), false);
   const owned = await invokeRootTool('team_task_list', { owner: 'implementer' });
   assert.equal(owned.isError, false, JSON.stringify(owned));
   assert.ok(owned.value.tasks.some(task => task.id === taskId && task.owner === 'implementer'));

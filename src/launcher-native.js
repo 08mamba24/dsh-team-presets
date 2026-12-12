@@ -4,6 +4,7 @@ import { checkedControlEntry, delegationFailure } from './team-driver.js';
 import { validRoleToolList } from './role-tools.js';
 import { REPLACEMENT_OWNER } from './replacement-store.js';
 import { createPresetCompactionEntry } from './preset-compaction.js';
+import { hostAdapter } from './host-adapter.js';
 
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
@@ -46,17 +47,17 @@ async function observeLive(ctx, root, member, signal) {
   try { selection = agent.model?.current(); route = routeOf(selection); } catch { /* No options/default fallback. */ }
   if (route) Object.assign(facts, route, { routeEvidence: 'effective-next-step-only' });
   if (agent.status === 'idle' || agent.status === 'running') facts.status = agent.status;
-  if (agent.status === 'idle' && route && typeof agent.ctx?.tools?.resolve === 'function') {
+  if (agent.status === 'idle' && route) {
     let toolSet, names;
     try {
       if (!sameLive(ctx, root, member, agent) || agent.status !== 'idle') return base;
-      toolSet = await agent.ctx.tools.resolve({ agent, modelSelection: selection, signal });
+      toolSet = await hostAdapter(ctx).capture(agent.ctx, agent, selection, signal);
       signal.throwIfAborted();
       if (!sameLive(ctx, root, member, agent) || agent.status !== 'idle') return base;
       let afterRoute;
       try { afterRoute = routeOf(agent.model.current()); } catch { return base; }
       if (!sameRoute(route, afterRoute)) return base;
-      names = [...toolSet.view(agent).keys()];
+      names = [...toolSet.names];
       if (names.some(name => !text(name, 200))) names = undefined;
     } catch { names = undefined; }
     finally {
@@ -168,7 +169,7 @@ export function makeLauncherSpawnCall(member, { workspace, prompt } = {}) {
     || typeof member.agentPreset !== 'string'
     || !ID.test(member.agentPreset) || typeof workspace !== 'string' || !isAbsolute(workspace) || !text(prompt, 8000)) fail('LAUNCHER_SPAWN_INPUT_INVALID');
   return { type: 'tool-call', id: `dsh-team-launcher-${randomUUID()}`, name: SPAWN,
-    arguments: JSON.stringify({ name: member.name, description: member.description, cwd: workspace,
+    arguments: JSON.stringify({ name: member.name, description: member.description,
       provider: member.provider, model: member.model, reasoning_effort: member.reasoningEffort,
       agent_preset: member.agentPreset, prompt }) };
 }

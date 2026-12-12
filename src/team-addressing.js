@@ -1,6 +1,7 @@
 import { readReplacementRecord, replacementCandidateOf } from './member-replacement.js';
 import { readReplacementRow } from './replacement-store.js';
 import { nativeRoleControlFromHost } from './team-host.js';
+import { bindHostContext, hostAdapter } from './host-adapter.js';
 
 // rc.7 compatibility label only: logical names are now every replaced or removed member.
 export const LOGICAL_TEAM_ROLES = Object.freeze(['implementer', 'reviewer']);
@@ -109,6 +110,16 @@ function recordAccess(nativeSubagents, { readRecord, fixedRootId, assertCurrent 
   return { current, recordForRoot, recordForCaller };
 }
 
+function guardedServiceMethod(service, method, current) {
+  return (...args) => {
+    current();
+    const result = method.apply(service, args);
+    if (result && typeof result.then === 'function') return Promise.resolve(result).finally(current);
+    current();
+    return result;
+  };
+}
+
 function projectionFor(states, name) {
   for (const state of states) {
     if (state.mode === 'native') continue;
@@ -155,10 +166,16 @@ export function resolveLogicalTeamTarget(value, target) {
 
 /** Project the append-only native catalog onto stable logical role paths. */
 export function projectLogicalTeamAgents(value, entries) {
-  if (!Array.isArray(entries)) fail('TEAM_ADDRESS_NATIVE_RESULT_INVALID');
+  const envelope = !Array.isArray(entries);
+  if (envelope && (!entries || typeof entries !== 'object'
+    || Object.keys(entries).sort().join(',') !== 'agents,limit,running'
+    || !Number.isSafeInteger(entries.running) || entries.running < 0
+    || !Number.isSafeInteger(entries.limit) || entries.limit < 1
+    || !Array.isArray(entries.agents))) fail('TEAM_ADDRESS_NATIVE_RESULT_INVALID');
+  const rows = envelope ? entries.agents : entries;
   const states = statesOf(value);
   const projected = [];
-  for (const entry of entries) {
+  for (const entry of rows) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.name !== 'string') {
       fail('TEAM_ADDRESS_NATIVE_RESULT_INVALID');
     }
@@ -166,7 +183,9 @@ export function projectLogicalTeamAgents(value, entries) {
     if (!projection.managed) projected.push(entry);
     else if (projection.name !== undefined) projected.push({ ...entry, name: projection.name });
   }
-  return projected;
+  // Capacity comes from the native tree pool, including pending reservations.
+  // Visible catalog length cannot substitute for its running/limit values.
+  return envelope ? { ...entries, agents: projected } : projected;
 }
 
 /** Project native descendant rows before the original list_agents body renders them. */
@@ -225,16 +244,21 @@ export function createLogicalSubagents(nativeSubagents, { readRecord, fixedRootI
       if (property === CORDIS_TRACKER || property === CORDIS_ORIGINAL) return undefined;
       if (property === 'resolveName') return async (caller, name, signal) => {
         const { record } = recordForCaller(caller);
-        return nativeSubagents.resolveName(caller, resolveLogicalTeamTarget(record, name), signal);
+        try { return await nativeSubagents.resolveName(caller, resolveLogicalTeamTarget(record, name), signal); }
+        finally { current(); }
       };
       if (property === 'listDescendants') return async (rootId, signal) => {
         current();
         const record = recordForRoot(rootId);
-        return projectLogicalTeamDescendants(record, await nativeSubagents.listDescendants(rootId, signal));
+        let rows;
+        try { rows = await nativeSubagents.listDescendants(rootId, signal); }
+        finally { current(); }
+        return projectLogicalTeamDescendants(record, rows);
       };
       if (property === 'namesOf') return agent => {
         const { record } = recordForCaller(agent);
         const names = nativeSubagents.namesOf(agent);
+        current();
         return {
           self: projectLogicalTeamName(record, names.self),
           ...(names.parent === undefined ? {} : { parent: projectLogicalTeamName(record, names.parent) }),
@@ -244,7 +268,7 @@ export function createLogicalSubagents(nativeSubagents, { readRecord, fixedRootI
       if (typeof value !== 'function') return value;
       let callable = bound.get(value);
       if (callable === undefined) {
-        callable = value.bind(nativeSubagents);
+        callable = guardedServiceMethod(nativeSubagents, value, current);
         bound.set(value, callable);
       }
       return callable;
@@ -310,6 +334,7 @@ export function createLogicalAgentTeams(nativeAgentTeams, nativeSubagents,
       if (property === 'listTasks') return caller => {
         current();
         const tasks = nativeAgentTeams.listTasks(caller);
+        current();
         if (!Array.isArray(tasks)) fail('TEAM_ADDRESS_NATIVE_RESULT_INVALID');
         return tasks.map(task => project(caller, task));
       };
@@ -317,7 +342,7 @@ export function createLogicalAgentTeams(nativeAgentTeams, nativeSubagents,
       if (typeof value !== 'function') return value;
       let callable = bound.get(value);
       if (callable === undefined) {
-        callable = (...args) => { current(); return value.apply(nativeAgentTeams, args); };
+        callable = guardedServiceMethod(nativeAgentTeams, value, current);
         bound.set(value, callable);
       }
       return callable;
@@ -346,7 +371,7 @@ export function registerReusableLogicalTeamTaskDelegate(ctx, definition) {
   const when = isReusableLogicalTeamTaskDelegate(definition)
     ? reusableLogicalTeamTaskDelegates.get(definition) : undefined;
   if (typeof when !== 'function') fail('TEAM_ADDRESS_NATIVE_CONTROL_UNAVAILABLE');
-  return ctx.tools.register(definition, { when });
+  return hostAdapter(ctx).registerConditional(ctx, definition, when);
 }
 
 function nativeTeamEnabled(nativeAgentTeams, agent) {
@@ -405,9 +430,13 @@ function bindOwnedScopeParent(scopeApi, key, parent) {
 function bridgeNativeControl(ctx, nativeSubagents, settings, bridgedDefinitions) {
   return async (exec, next) => {
     if (!bridgedDefinitions.has(exec.name)) return next();
-    if (!sameService(ctx.get('subagents'), nativeSubagents)) fail('TEAM_ADDRESS_HOST_CHANGED');
+    const current = () => {
+      if (!sameService(ctx.get('subagents'), nativeSubagents)) fail('TEAM_ADDRESS_HOST_CHANGED');
+    };
+    const checkedNext = async () => { try { return await next(); } finally { current(); } };
+    current();
     const caller = exec.agent;
-    if (caller === undefined) return next();
+    if (caller === undefined) return checkedNext();
     // Bind argument rewriting to the exact official definition admitted at
     // install time and to this step's live activation.  A later Agent-local
     // shadow (including one installed while approval is pending) must not
@@ -418,7 +447,7 @@ function bridgeNativeControl(ctx, nativeSubagents, settings, bridgedDefinitions)
     if (selected !== bridgedDefinitions.get(exec.name)) {
       fail('TEAM_ADDRESS_NATIVE_CONTROL_UNAVAILABLE');
     }
-    if (exec.name === 'wait_agent') return next();
+    if (exec.name === 'wait_agent') return checkedNext();
     const root = nativeSubagents.rootOf(caller);
     const record = readReplacementRow(settings, root.id).value;
     const logicalArguments = exec.arguments;
@@ -431,7 +460,7 @@ function bridgeNativeControl(ctx, nativeSubagents, settings, bridgedDefinitions)
     }
     let result;
     try {
-      result = await next();
+      result = await checkedNext();
     } finally {
       exec.arguments = logicalArguments;
     }
@@ -459,6 +488,8 @@ export async function mountLogicalNativeControl(ctx,
     || typeof host?.scopeApi?.scopeOf !== 'function' || typeof host.scopeApi.createScope !== 'function'
     || typeof host.scopeApi.bindScopeParent !== 'function'
     || typeof host.scopeApi.scopeParentOf !== 'function') fail('TEAM_ADDRESS_HOST_UNAVAILABLE');
+  const adapter = host.adapter ?? hostAdapter(ctx);
+  bindHostContext(ctx, adapter);
   const key = host.scopeApi.scopeOf(ctx);
   if (key === undefined) fail('TEAM_ADDRESS_SCOPE_UNAVAILABLE');
   const bridgedDefinitions = bridgeDefinitions === undefined ? new Map()
@@ -495,7 +526,7 @@ export async function mountLogicalNativeControl(ctx,
   const names = [...(interrupt ? [...CONTROL_NAMES, 'interrupt_agent'] : CONTROL_NAMES),
     ...(tasks ? TASK_NAMES : [])];
   const bridgedNames = new Set(bridgedDefinitions.keys());
-  const before = new Map(names.map(name => [name, ctx.tools.get(name, key)]));
+  const before = new Map(names.map(name => [name, adapter.get(ctx, name, key)]));
   const fibers = [], releases = [];
   try {
     let parentKey = nativeKey;
@@ -516,15 +547,16 @@ export async function mountLogicalNativeControl(ctx,
     fibers.push(isolated.plugin(host.controlModule, { interrupt }));
     await fibers.at(-1);
     if (tasks) {
-      fibers.push(isolated.plugin(host.taskModule, {}));
-      await fibers.at(-1);
+      const captured = await adapter.mountModule(isolated, host.taskModule, {});
+      fibers.push(captured.fiber);
+      const taskDefinitions = new Map(captured.definitions().map(definition => [definition.name, definition]));
       // The physical Team plugin owns schemas, rendering, CAS and bodies.  Its
       // private `when` registration is not part of ToolDefinition, so publish
       // a thin delegate whose exact reuse contract carries that predicate into
       // a role Preset and repeats it inside the body too.
       // Agent scopes remain below this ancestor and retain final masks/guards.
       for (const name of TASK_NAMES) {
-        const definition = ctx.tools.get(name, key);
+        const definition = taskDefinitions.get(name);
         const active = agent => {
           if (!sameService(ctx.get('agentTeams'), nativeAgentTeams)) fail('TEAM_ADDRESS_HOST_CHANGED');
           return nativeTeamEnabled(nativeAgentTeams, agent);
@@ -532,11 +564,11 @@ export async function mountLogicalNativeControl(ctx,
         const delegated = delegatedTaskDefinition(definition, active);
         const when = ({ agent }) => active(agent);
         reusableLogicalTeamTaskDelegates.set(delegated, when);
-        releases.push(delegateScope.ctx.tools.register(delegated, { when }));
+        releases.push(adapter.registerConditional(delegateScope.ctx, delegated, when));
       }
     }
     for (const name of names) {
-      const definition = ctx.tools.get(name, key);
+      const definition = adapter.get(ctx, name, key);
       const bridged = bridgedNames.has(name);
       if (!definition || definition.name !== name
         || (bridged
@@ -563,10 +595,107 @@ const ROOT_ADDRESS_INJECT = Object.freeze([
   'tools', 'subagents', 'agents', 'systemPrompt', 'agentTeams', 'settings', 'agentPresets',
 ]);
 
+/**
+ * Registry Hosts expose immutable invocation arguments. Put the official
+ * controls in the exact Agent's own scope, with the logical service view,
+ * rather than rewriting an invocation admitted for an ancestor's definition.
+ * The Host pipeline still owns lookup, approval, cancellation and rendering.
+ */
+function startAgentRootInstall(ctx, agent, presetKey, host) {
+  const adapter = host.adapter;
+  bridgeControlForPreset(ctx, agent, presetKey);
+  for (const name of [...CONTROL_NAMES, 'interrupt_agent', ...TASK_NAMES]) {
+    const own = adapter.unconditional(ctx, name, agent);
+    const inherited = adapter.unconditional(ctx, name, presetKey);
+    if (own !== inherited) fail('TEAM_ADDRESS_LAYER_OCCUPIED');
+  }
+  const entry = { owners: new WeakSet(), refs: 0, addon: undefined, disposing: undefined };
+  entry.install = (async () => {
+    const addon = adapter.rootContext(ctx).plugin({ name: 'dsh-team-agent-addressing',
+      inject: ROOT_ADDRESS_INJECT,
+      async apply(injected) {
+        bindHostContext(injected, adapter);
+        const nativeSubagents = injected.get('subagents'), nativeAgentTeams = injected.get('agentTeams');
+        const settings = injected.get('settings');
+        const readRecord = rootId => readReplacementRow(settings, rootId).value;
+        const logicalSubagents = createLogicalSubagents(nativeSubagents, {
+          fixedRootId: agent.id, readRecord, assertCurrent: () => injected.get('subagents'),
+        });
+        const logicalTeams = createLogicalAgentTeams(nativeAgentTeams, nativeSubagents, {
+          fixedRootId: agent.id, readRecord, assertCurrent: () => injected.get('agentTeams'),
+          assertSubagentsCurrent: () => injected.get('subagents'),
+        });
+        const backing = host.scopeApi.createScope(injected, {});
+        await backing.ctx.fiber;
+        const isolated = backing.ctx.isolate('subagents').isolate('agentTeams');
+        isolated.provide('subagents', logicalSubagents);
+        isolated.provide('agentTeams', logicalTeams);
+        // Reusing the Agent key adds scoped contributions, not a new parent
+        // binding. Its Host-owned preset ancestry and existing masks stay intact.
+        const layer = host.scopeApi.createScope(isolated, agent);
+        await layer.ctx.fiber;
+        bindHostContext(layer.ctx, adapter);
+        const mounted = [];
+        try {
+          mounted.push(layer.ctx.plugin(host.controlModule, { interrupt: true }));
+          await mounted.at(-1);
+          const protectedDefinitions = new Map([...CONTROL_NAMES, 'interrupt_agent']
+            .map(name => [name, adapter.get(layer.ctx, name, agent)]));
+          // Capture the module's public registry contribution while mounting it
+          // privately. Its unscoped catalog includes disabled Team tools without
+          // pretending the opaque Preset key is an Agent.
+          const tasks = await adapter.mountModule(isolated, host.taskModule, {});
+          mounted.push(tasks.fiber);
+          const definitions = new Map(tasks.definitions().map(definition => [definition.name, definition]));
+          for (const name of TASK_NAMES) {
+            const active = caller => {
+              if (!sameService(injected.get('agentTeams'), nativeAgentTeams)
+                || !sameService(injected.get('subagents'), nativeSubagents)) fail('TEAM_ADDRESS_HOST_CHANGED');
+              return nativeTeamEnabled(nativeAgentTeams, caller);
+            };
+            const definition = delegatedTaskDefinition(definitions.get(name), active);
+            const when = ({ agent: caller }) => active(caller);
+            reusableLogicalTeamTaskDelegates.set(definition, when);
+            adapter.registerConditional(layer.ctx, definition, when);
+            protectedDefinitions.set(name, definition);
+          }
+          for (const name of CONTROL_NAMES) {
+            if (adapter.get(layer.ctx, name, agent)?.name !== name) fail('TEAM_ADDRESS_NATIVE_CONTROL_UNAVAILABLE');
+          }
+          // Own registrations normally bypass that scope's inherited masks.
+          // A fresh descendant view makes these same contributions inherited,
+          // so every root/ancestor mask is checked again at final dispatch,
+          // including masks installed while approval was pending.
+          for (const definition of protectedDefinitions.values()) adapter.guardDefinition(definition, agent);
+          layer.ctx.tools.guard(exec => {
+            if (exec.agent !== agent || !protectedDefinitions.has(exec.name)) return;
+            if (adapter.selected(layer.ctx, exec) !== protectedDefinitions.get(exec.name)) {
+              return { reason: 'TEAM_ADDRESS_TOOL_AUTHORITY_CHANGED',
+                info: { name: 'TeamAddressingError', code: 'TEAM_ADDRESS_TOOL_AUTHORITY_CHANGED' } };
+            }
+          });
+        } catch (error) {
+          for (const fiber of mounted.reverse()) { try { await fiber.dispose(); } catch { /* Preserve cause. */ } }
+          try { await layer.dispose(); } catch { /* Preserve cause. */ }
+          try { await backing.dispose(); } catch { /* Preserve cause. */ }
+          throw error;
+        }
+      } });
+    entry.addon = addon;
+    try { await addon; }
+    catch (error) { await addon.dispose(); throw error; }
+  })();
+  rootInstalls.set(agent, entry);
+  entry.install.catch(() => { if (rootInstalls.get(agent) === entry) rootInstalls.delete(agent); });
+  return entry;
+}
+
 function bridgeControlForPreset(ctx, agent, presetKey) {
-  const occupiedControl = CONTROL_NAMES.filter(name => ctx.tools.get(name, presetKey) !== ctx.tools.get(name));
+  const adapter = hostAdapter(ctx);
+  const get = (name, scope) => adapter.get(ctx, name, scope);
+  const occupiedControl = CONTROL_NAMES.filter(name => get(name, presetKey) !== get(name));
   const occupiedOther = ['interrupt_agent', ...TASK_NAMES]
-    .filter(name => ctx.tools.get(name, presetKey) !== ctx.tools.get(name));
+    .filter(name => get(name, presetKey) !== get(name));
   if (occupiedControl.length === 0 && occupiedOther.length === 0) return undefined;
   if (occupiedOther.length !== 0 || occupiedControl.length !== CONTROL_NAMES.length) {
     fail('TEAM_ADDRESS_LAYER_OCCUPIED');
@@ -580,7 +709,7 @@ function bridgeControlForPreset(ctx, agent, presetKey) {
     ? modules.filter(module => module?.moduleName === OFFICIAL_NATIVE_CONTROL_MODULE) : [];
   if (nativeControls.length !== 1 || !Array.isArray(composition?.leakedServices)
     || composition.leakedServices.length !== 0) fail('TEAM_ADDRESS_LAYER_OCCUPIED');
-  const definitions = new Map(CONTROL_NAMES.map(name => [name, ctx.tools.get(name, presetKey)]));
+  const definitions = new Map(CONTROL_NAMES.map(name => [name, get(name, presetKey)]));
   if ([...definitions].some(([name, definition]) => definition?.name !== name)) {
     fail('TEAM_ADDRESS_LAYER_OCCUPIED');
   }
@@ -590,7 +719,7 @@ function bridgeControlForPreset(ctx, agent, presetKey) {
 function startRootInstall(ctx, presetKey, host, bridgeDefinitions) {
   const entry = { owners: new WeakSet(), refs: 0, addon: undefined, layer: undefined, disposing: undefined };
   entry.install = (async () => {
-    const addon = ctx.root.plugin({ name: 'dsh-team-root-addressing', inject: ROOT_ADDRESS_INJECT,
+    const addon = host.adapter.rootContext(ctx).plugin({ name: 'dsh-team-root-addressing', inject: ROOT_ADDRESS_INJECT,
       async apply(injected) {
         const layer = host.scopeApi.createScope(injected, presetKey);
         entry.layer = layer;
@@ -637,7 +766,7 @@ async function releaseRootInstall(presetKey, entry, ctx) {
  */
 export async function installRootAddressing(ctx, agent, host) {
   host ??= await nativeRoleControlFromHost();
-  if (!agent?.ctx || !ctx?.root || typeof ctx.root.plugin !== 'function'
+  if (!agent?.ctx || typeof host?.adapter?.rootContext !== 'function'
     || typeof ctx.effect !== 'function' || typeof ctx.get !== 'function' || typeof ctx.tools?.get !== 'function'
     || typeof host?.scopeApi?.scopeOf !== 'function'
     || typeof host.scopeApi.scopeParentOf !== 'function' || typeof host.scopeApi.createScope !== 'function') {
@@ -646,19 +775,22 @@ export async function installRootAddressing(ctx, agent, host) {
   const agentKey = host.scopeApi.scopeOf(agent.ctx);
   const presetKey = agentKey === undefined ? undefined : host.scopeApi.scopeParentOf(agentKey);
   if (agentKey !== agent || presetKey === undefined) fail('TEAM_ADDRESS_SCOPE_UNAVAILABLE');
-  let entry = rootInstalls.get(presetKey);
+  bindHostContext(ctx, host.adapter);
+  const installKey = host.adapter.registry ? agent : presetKey;
+  let entry = rootInstalls.get(installKey);
   if (entry?.disposing !== undefined) {
     await entry.disposing;
-    entry = rootInstalls.get(presetKey);
+    entry = rootInstalls.get(installKey);
   }
-  entry ??= startRootInstall(ctx, presetKey, host, bridgeControlForPreset(ctx, agent, presetKey));
+  entry ??= host.adapter.registry ? startAgentRootInstall(ctx, agent, presetKey, host)
+    : startRootInstall(ctx, presetKey, host, bridgeControlForPreset(ctx, agent, presetKey));
   if (!entry.owners.has(ctx)) {
     entry.owners.add(ctx);
     entry.refs++;
     try {
-      ctx.effect(() => async () => releaseRootInstall(presetKey, entry, ctx), 'dsh-team-root-addressing');
+      ctx.effect(() => async () => releaseRootInstall(installKey, entry, ctx), 'dsh-team-root-addressing');
     } catch (error) {
-      await releaseRootInstall(presetKey, entry, ctx);
+      await releaseRootInstall(installKey, entry, ctx);
       throw error;
     }
   }

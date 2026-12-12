@@ -22,16 +22,43 @@ SHA512; receipts also retain installer and app.asar SHA256. Feed hashes and HTTP
 object validators detect repackaging. This does not establish that an object
 whose feed and HTTP validators both remain unchanged has retained its bytes.
 
-The plugin defaults to the highest published SemVer release with a TGZ and
-GitHub SHA256 digest, including prereleases. Its release tag resolves to an exact
-commit and its downloaded digest is verified. New tags, tag moves, installer
-changes and plugin releases invalidate deduplication. Unchanged terminal results
+Every observation has independent `published` and `current` entrypoints.
+`published` is the highest SemVer release with a TGZ and GitHub SHA256 digest,
+including prereleases; its tag resolves to an exact commit and its downloaded
+digest is verified. `current` resolves the repository default branch to an exact
+commit and packages that checkout with lifecycle scripts disabled. A manual
+`plugin_ref` adds a third `candidate` entrypoint; it never replaces either one. New tags, tag moves, installer
+changes, main commits and plugin releases invalidate deduplication per entrypoint. Unchanged terminal results
 do not rerun; infrastructure failures retry after six hours. Manual `force`
 repeats immediately. Once a feed has attested an installer, the version Issue
 retains its URL and SHA512. After the feed advances, the original bytes can still
 be revalidated for tag moves and new plugin builds; HTTP object changes trigger
 another probe. A historical installer that was never observed remains unavailable;
 URLs are never guessed.
+
+## Early npm interface checks
+
+An independent Ubuntu job installs the exact `@deepseek-ai/dsh` version using
+Node 24.22.3, with lifecycle scripts disabled and an isolated HOME/configuration.
+It records the resolved package-lock digest and preserves the lock as evidence.
+This job does not wait for the Desktop feed. It probes the published TGZ and main
+separately, plus the exact candidate when requested.
+
+The monitor checks public Host exports according to their actual migration:
+old executor through `0.2.3-alpha.2`, native registry and ToolStep from alpha.3,
+and persisted Session data/store from alpha.4. Host installation/import failures
+are `infrastructure-error` at `dependency-install` or `setup`. Once the Host is
+ready, the probe imports the unbound plugin entries, calls its role catalog with
+real Cordis/ToolsService/native registry, and feeds the unmodified official
+`list_agents` body result into the plugin's member projection. Only source-bound
+product errors establish `incompatible`.
+
+The current-session entry resolves a physical Desktop host at module load; it is
+explicitly deferred to platform acceptance. The npm fixture uses in-memory
+agents and list services, makes no model calls, and does not launch a full Team.
+A passed npm probe is `needs-review` with `interfaceChecksPassed: true`, never a
+full compatibility verdict. Its result cannot satisfy Desktop admission or
+replace a platform receipt.
 
 ## Platform verification
 
@@ -44,12 +71,14 @@ paid provider is started.
 Every available archive is inspected for the public native API exports used by
 the plugin. An unknown archive is `needs-review`: the monitor does not change
 `REVIEWED_HOSTS`, broaden `engines.dsh`, or run business work around admission.
-With an already reviewed archive, the native CLI installs the exact TGZ, and six
-native suites from the monitor checkout exercise the CLI-installed TGZ. Both
+With an already reviewed archive, the native CLI installs the exact TGZ, and
+version-appropriate native suites from the monitor checkout exercise the
+CLI-installed TGZ. The rc.5 control runs all eight suites. rc.1 runs six core
+suites and records the legacy-migration gap described below. Both
 the harness and receipt digests are recorded. This lets a harness defect be
 corrected without changing an immutable release artifact. The suites cover
-role admission, settings persistence, logical addressing,
-official Web profile replacement, and actual rc.6 teams with changed and
+role admission, settings persistence, logical addressing, native/PTC role-tool
+authority, multi-member Web lifecycle, official Web profile replacement, and actual rc.6 teams with changed and
 unchanged defaults. The CLI then removes the plugin. Cleanup failure prevents a
 verified receipt. Known-runtime Windows lifecycle regression remains in the
 existing Windows acceptance workflow.
@@ -76,7 +105,7 @@ Controls have separate receipts and cannot replace the current feed observation.
 Both controls must verify the same plugin build before a version Issue can close.
 Every successful receipt binds the planned upstream commit, plugin commit and
 TGZ digest, installer digests, native API contract, installed name/version and
-the six uniquely named suite receipts. The publisher checks these identities
+all required uniquely named suite receipts. The publisher checks these identities
 again against one expected build for both platforms. Missing or inconsistent
 proof cannot close an Issue. Timeouts, crashes, CLI/runner errors and failed
 cleanup remain infrastructure failures; only source-bound API or business
@@ -87,6 +116,34 @@ error codes. Admission-pending results still need the complete API contract,
 artifact identities and cleanup; an unpublished official artifact has a separate
 pending result without implying execution.
 
+## Legacy migration boundary
+
+The current rc.1 adaptation does not execute a real cross-version persisted seed.
+Old rc.6/rc.7 plugin packages are pinned to the old Host and use removed APIs;
+starting them directly inside rc.1 is not a valid migration fixture. The
+`legacy-changed` and `legacy-unchanged` suites therefore run only on the reviewed
+rc.5 controls. The rc.1 multi-role script still runs current-package Team creation,
+member operations and same-version cold restore, and explicitly records that its
+old-package seed portion was not executed.
+
+A successful rc.1 core run carries `nativeChecksPassed: true` and
+`migrationCoverage: { status: "not-verified", suites: ["legacy-changed",
+"legacy-unchanged"], reason: "..." }`. Its overall status remains `needs-review`;
+it cannot become `verified` or close the version Issue. An old package failing
+before it can create its seed is infrastructure/fixture evidence, not a candidate
+product failure. The reporter rejects a receipt that omits this boundary or claims
+that the excluded migration suites passed.
+
+The next migration acceptance must create durable settings and JSONL histories
+with the reviewed rc.5 runtime and old package, close that runtime cleanly, then
+upgrade the same isolated data to rc.1/current package and verify identity,
+responsibility, changed/unchanged defaults, permission revocation and continuation.
+No hand-authored replacement seed can stand in for that before/after execution.
+It should reuse the already downloaded rc.5 control artifact on each runner,
+without a second platform-baseline download. Completing that evidence is separate
+from this adaptation PR's independent review; neither merges nor these checks
+constitute release or daily-install authorization.
+
 ## Results and ownership
 
 The metadata-only reporting job has `issues: write`; the Host jobs have only
@@ -94,9 +151,10 @@ repository read permission and do not inherit a repository credential. The
 workflow serializes reporters. It maintains one bot-owned Issue per Harness
 version, including closed Issues. The body contains the latest platform facts
 and a machine marker; comments remain available for human discussion. Changes
-reopen the same Issue. Only two complete verified platform receipts, with no
-unreviewed upstream source commit, close it. Candidates that pass remain pending
-until non-author review and published-byte verification. Missing artifacts, corrupt receipts,
+reopen the same Issue. Only complete published-byte platform receipts and rc.5 controls, with no
+unreviewed upstream source commit, plus passing npm interfaces and current-main
+checks, close it. Candidates retain their own pending result until non-author review and
+published-byte verification; candidate success cannot close a published failure. Missing artifacts, corrupt receipts,
 missing jobs, failed downloads and unavailable source observations cannot be
 reported as compatible. Observation failures use a separate monitor-health Issue.
 The report distinguishes `verified`, `needs-review`, `incompatible`, and
@@ -115,7 +173,8 @@ the installable TGZ and checksum as in the rc.7 release process.
    covered. Do not treat an automated source comparison as semantic approval.
 2. Dispatch **Upstream Harness compatibility** on `main`, set `tag` to the exact
    upstream tag, `plugin_ref` to the candidate's full 40-character commit in this
-   repository, and `force` to true. Empty `plugin_ref` tests the published TGZ.
+   repository, and `force` to true. Published TGZ and current main remain separate
+   observations in that run; empty `plugin_ref` omits only the candidate.
    The candidate is packaged with lifecycle scripts disabled. It is never merged
    or released by the monitor.
 3. Obtain non-author review of API changes, the proposed support-matrix and
@@ -131,10 +190,68 @@ the installable TGZ and checksum as in the rc.7 release process.
    maintainers own that PR's merge. Verify the public catalog after it merges;
    source directory, CDN catalog and the native Discover index can sync at
    different times.
-5. Dispatch again with empty `plugin_ref` to test the published bytes. Record the
+5. Dispatch again with empty `plugin_ref` to test the new published bytes and main. Record the
    review/release/catalog links in the version Issue. Its platform report updates
    without creating another Issue for the same Harness version.
 
 Only the default-branch workflow publishes Issues. Pull requests run the monitor
-unit tests; feature pushes exercise planning and platform jobs but upload report
-previews. The schedule becomes active after the workflow is merged into main.
+unit tests; compatibility/feature pushes automatically append their exact pushed
+SHA as the candidate, exercise planning/platform/npm jobs, and upload report
+previews. Do not dispatch the same candidate again after such a push. The schedule becomes active after the workflow is merged into main.
+
+A push whose ref exactly matches `refs/heads/compat/dsh-v<version>` selects only
+that upstream release, plus the rc.5 regression controls. For example,
+`compat/dsh-v0.3.0-rc.1` does not expand the candidate matrix over historical
+releases. An explicit manual `tag` takes precedence; schedules still discover
+all applicable releases. Malformed versions under that branch prefix fail
+planning rather than silently expanding the scope.
+
+
+## Report contract for a local maintenance reader
+
+The existing artifact name `compat-summary` and file `summary.json` are retained.
+Schema 2 adds independent entrypoints while keeping the old observations as
+**published-only aliases**:
+
+```text
+schemaVersion: 2
+repo, runUrl, monitorSha
+states[upstreamVersion]:
+  version, schemaVersion: 2
+  entrypoints:
+    published: { plugin, expected, observations, controls, npm }
+    current:   { plugin, expected, observations, controls, npm }
+    candidate: { plugin, expected, observations, controls, npm }  # when requested
+  expected, observations, controls  # aliases of published only
+```
+
+`plugin` binds kind, repository and exact commit. A published package also binds
+release tag, URL and SHA256. Each `expected` object names the upstream version,
+upstream commit, plugin, validation digest, two observation fingerprints, two
+control fingerprints and the npm fingerprint. Each receipt carries `entrypoint`,
+`probe` (`desktop` or `npm`), `target`, `status`, `stage`, the same identities,
+`checkedAt` and `runUrl`. npm receipts additionally bind the dependency lock,
+packed plugin, probe script and structured receipt digests. Their
+`interfaceProbe.checks` and `interfaceChecksPassed` describe the limited coverage.
+
+A reader must first verify the GitHub run's repository, workflow path, default
+branch and exact `head_sha` against `monitorSha`; an arbitrary local file, branch
+artifact or Issue body is not a trusted execution source. Then match each receipt
+to its planned expected fingerprint, upstream commit, plugin identity and
+validation digest. A retained candidate or cached receipt may refer to an older
+upstream commit, plugin or validation generation; it is not evidence for changed
+inputs. Missing/mismatched reports remain pending or infrastructure failures.
+Do not infer compatibility from an Actions green badge, Issue closure, another
+entrypoint's result or npm success alone.
+
+The reporter updates only the lane named by the planned case. It rejects duplicate
+receipts for one fingerprint. Published failures remain visible when main or a
+candidate passes, and a missing published npm job keeps the version Issue open.
+Repeated identical input sets reuse their own recorded results; changing the
+monitor/fixture/workflow digest invalidates all affected cached observations.
+
+The bot Issue marker now uses bounded deflate/base64 (`dsh-upstream-compat:v2`)
+to keep dual-entrypoint source evidence within GitHub's body limit. The monitor
+continues to read historical uncompressed v1 markers. The downloadable JSON
+summary remains uncompressed; it is saved before Issue publication, so an Issue
+API or size failure cannot discard the compatibility receipts.

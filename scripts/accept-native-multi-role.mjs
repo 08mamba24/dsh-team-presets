@@ -1,3 +1,4 @@
+import { nativeRuntime, nativeAgentRows, setNativeRoutes } from './native-runtime.mjs';
 /** Official Web profile multi-member acceptance with a local scripted provider and temporary data. */
 import assert from 'node:assert/strict';
 import { describeNativeError } from './native-error.mjs';
@@ -77,6 +78,7 @@ if (process.env.DSH_MULTI_ROLE_ACCEPT_LAB === undefined) {
 }
 const require = createRequire(join(runtime, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
+const native = await nativeRuntime(load);
 const [boot, { PROFILE_TEMPLATES }, { runProfile }, { createLaunchEnvironmentSnapshot }, { defineTool }] = await Promise.all([
   load('dsh-app-boot'), load('dsh-official-bundles'), load('dsh/profile-boot'), load('dsh-launch-environment'), load('dsh-tools'),
 ]);
@@ -128,8 +130,8 @@ async function* stream(request) {
   else if (addition?.phase === 'spawning') mode = 'addition-ready';
   const key = id + ':' + (mode ?? 'idle'), step = (steps.get(key) ?? 0) + 1; steps.set(key, step);
   const agent = ctx.agents.get(id);
-  const tools = await agent.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal });
-  try { visible.push({ childId: id, phase: mode, tools: [...tools.view(agent).keys()].sort() }); } finally { tools.dispose(); }
+  const tools = await native.capture(agent.ctx.tools, agent, agent.model.current(), signal);
+  try { visible.push({ childId: id, phase: mode, tools: tools.names.sort() }); } finally { tools.dispose(); }
   if (mode === 'addition-ready' && step === 1) yield* toolCall('multi_research_write', { text: 'FORBIDDEN before active' });
   if (mode === 'frontend-work' && step === 1) yield* toolCall('multi_frontend_write', { text: 'frontend work' });
   if (mode === 'backend-work' && step === 1) yield* toolCall('multi_backend_write', { text: 'backend work' });
@@ -197,10 +199,13 @@ async function startFixture({ resume = false, legacy = false, initialTemplate } 
     : await ctx.agents.create({ sessionId: ROOT, meta: { cwd: workspace }, agentOptions: routeOf('root'), setup });
   const allowedModels = ['root', 'frontend', 'backend', 'tester', 'reviewer', 'researcher', 'designer', 'implementer']
     .map(name => ({ provider: 'isolated-provider', model: name + '-model' }));
-  if (!rootHandle.agent.session.snapshotEvents().some(event => event.type === 'subagent/model-selection-policy')) {
-    rootHandle.agent.session.append('subagent/model-selection-policy', { allowedModels });
+  if (native.ToolStep) await setNativeRoutes(ctx, allowedModels);
+  else {
+    if (!rootHandle.agent.session.snapshotEvents().some(event => event.type === 'subagent/model-selection-policy')) {
+      rootHandle.agent.session.append('subagent/model-selection-policy', { allowedModels });
+    }
+    assert.deepEqual(ctx.sessionProjections.stateOf(rootHandle.agent.session, 'subagentModelSelectionPolicy'), allowedModels);
   }
-  assert.deepEqual(ctx.sessionProjections.stateOf(rootHandle.agent.session, 'subagentModelSelectionPolicy'), allowedModels);
   const approval = ctx.get('approval');
   assert.equal(typeof approval?.request, 'function', 'the official profile must compose the native approval service');
   const nativeRequest = approval.request;
@@ -238,9 +243,9 @@ async function command(text) {
 }
 async function rootTool(name, args) {
   await rootHandle.agent.whenIdle();
-  const toolSet = await rootHandle.agent.ctx.tools.resolve({ agent: rootHandle.agent, modelSelection: routeOf('root'), signal });
+  const toolSet = await native.capture(rootHandle.agent.ctx.tools, rootHandle.agent, routeOf('root'), signal);
   try {
-    const batch = await rootHandle.agent.runMaintenance(() => rootHandle.agent.ctx.tools.execute({ agent: rootHandle.agent, signal, toolSet,
+    const batch = await rootHandle.agent.runMaintenance(() => rootHandle.agent.ctx.tools.execute({ agent: rootHandle.agent, signal, ...toolSet.input,
       calls: [{ type: 'tool-call', id: 'root-' + randomUUID(), name, arguments: JSON.stringify(args) }] }));
     return batch.results[0].result;
   } finally { toolSet.dispose(); }
@@ -351,7 +356,9 @@ async function verifySoloFactory() {
 async function saveBoundDefaults() {
   const before = await configure({ action: 'inspect' }), retained = structuredClone(record()), tasks = taskSnapshot();
   const childIds = (await ctx.subagents.listDescendants(ROOT, signal)).map(row => row.id).sort();
-  const definition = rootHandle.agent.ctx.tools.executable('dsh_team_configure', rootHandle.agent);
+  const definition = native.declarations(rootHandle.agent.ctx.tools, rootHandle.agent)
+    .find(tool => tool.name === 'dsh_team_configure');
+  assert.ok(definition, 'the current-team editor must remain in the native registry');
   const custom = { ...roleTemplates.resolveRoleTemplate('researcher'), id: 'bound-research', native_tool_allowlist: ['team_task_get'] };
   const args = { expectedRevision: before.revision, customTemplates: [...before.customs, custom],
     members: [{ name: 'frontend', persona_prompt: before.template.members.find(member => member.name === 'frontend').persona_prompt + '\nFuture roots only.' }] };
@@ -363,7 +370,8 @@ async function saveBoundDefaults() {
   finally { forceConfigApproval = false; }
   assert.equal(applied.ok, true, JSON.stringify(applied)); assert.equal(applied.currentSessionNeedsNewRoot, true);
   assert.equal(applied.existingMembersChanged, false);
-  assert.equal(rootHandle.agent.ctx.tools.executable('dsh_team_configure', rootHandle.agent), definition, 'catalog save must not remount the current-team entry');
+  assert.equal(native.declarations(rootHandle.agent.ctx.tools, rootHandle.agent)
+    .find(tool => tool.name === 'dsh_team_configure'), definition, 'catalog save must not remount the current-team entry');
   assert.deepEqual(record(), retained); assert.deepEqual(taskSnapshot(), tasks);
   assert.deepEqual((await ctx.subagents.listDescendants(ROOT, signal)).map(row => row.id).sort(), childIds);
   assert.ok((await configure({ action: 'inspect' })).customs.some(row => row.id === 'bound-research'));
@@ -449,7 +457,7 @@ try {
   assert.ok((await configure({ action: 'inspect' })).customs.some(row => row.id === 'bound-research'));
   const listed = await rootTool('list_agents', {});
   assert.notEqual(listed.isError, true, JSON.stringify(listed));
-  assert.ok(listed.value.some(row => row.name === 'frontend')); assert.ok(listed.value.some(row => row.name === 'researcher'));
+  assert.ok(nativeAgentRows(listed.value).some(row => row.name === 'frontend')); assert.ok(nativeAgentRows(listed.value).some(row => row.name === 'researcher'));
   const nativeBefore = providerCalls.length;
   const coldSeq = (await ownSessionEvents(ctx, ids.frontend, signal)).at(-1)?.seq ?? -1;
   const delivered = await rootTool('send_message', { agent: 'frontend', message: 'Cold logical frontend continuation.' });
@@ -490,11 +498,11 @@ try {
   assert.equal(providerCalls.filter(call => call.childId === ids.reviewer).length, removedCalls);
   const afterRemovedReload = await rootTool('list_agents', {});
   assert.equal(afterRemovedReload.isError, false, JSON.stringify(afterRemovedReload));
-  assert.equal(afterRemovedReload.value.some(row => ['frontend', 'reviewer'].includes(row.name)), false);
+  assert.equal(nativeAgentRows(afterRemovedReload.value).some(row => ['frontend', 'reviewer'].includes(row.name)), false);
   check('removed original and replacement members remain fenced and hidden after a fresh Loader/registry/JSONL reload');
   await stopFixture();
   await verifySoloFactory();
-  if (legacyPlugin) {
+  if (legacyPlugin && !native.ToolStep) {
     profileCase = 'multi-role-upgraded-rc7';
     ROOT = 'session-' + randomUUID(); profileDir = undefined; scenario = 'legacy-launch';
     const legacy = JSON.parse(await readFile(join(legacyPlugin, 'examples/team-template.json'), 'utf8'));
@@ -517,6 +525,9 @@ try {
 finally {
   try { await boundedCleanup(); } catch (error) { errors.push(describeNativeError(error)); }
   const result = { sourceHead, runtime, platform: process.platform, passed: errors.length === 0, checks, errors, expectedErrors,
+    migrationCoverage: native.ToolStep
+      ? { status: 'not-verified', reason: 'No cross-version persisted seed was executed; the unchanged published rc.7 package does not admit this Host.' }
+      : { status: legacyPlugin && errors.length === 0 ? 'passed' : 'not-verified' },
     legacyPlugin: legacyPlugin ?? null, approvalRequests, providerCalls, observedToolSets: visible, observableBodies: bodies, nativeStarts: starts, accountEnvironmentInherited: false };
   await writeFile(receipt, JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
   process.exit(result.passed ? 0 : 1);

@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { classifyProbe, failureAssertions, CLASSIFICATION_PROBES } from './upstream-contract.mjs';
+import { classifyProbe, failureAssertions, CLASSIFICATION_PROBES, suitesFor, migrationCoverageFor } from './upstream-contract.mjs';
 
 export function isolatedEnvironment(lab, resources, platform = process.platform, source = process.env) {
   const home = join(lab, 'home'), temporary = join(lab, 'tmp');
@@ -31,13 +31,13 @@ export function isolatedEnvironment(lab, resources, platform = process.platform,
   };
 }
 
-async function hashFile(path, algorithm = 'sha256', encoding = 'hex') {
+export async function hashFile(path, algorithm = 'sha256', encoding = 'hex') {
   const hash = createHash(algorithm);
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest(encoding);
 }
 
-async function download(url, destination, expected, algorithm = 'sha256', encoding = 'hex') {
+export async function download(url, destination, expected, algorithm = 'sha256', encoding = 'hex') {
   const response = await fetch(url, { signal: AbortSignal.timeout(300000) });
   if (!response.ok) throw new Error('Download HTTP ' + response.status);
   // GitHub release downloads redirect to its release-assets origin. Official
@@ -56,7 +56,7 @@ async function download(url, destination, expected, algorithm = 'sha256', encodi
   return hashFile(destination);
 }
 
-async function run(executable, args, { env, cwd, log, timeout = 180000, allowFailure = false } = {}) {
+export async function run(executable, args, { env, cwd, log, timeout = 180000, allowFailure = false } = {}) {
   const child = spawn(executable, args, { env, cwd, detached: process.platform !== 'win32',
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', expired = false, killing;
@@ -99,7 +99,8 @@ async function main() {
   const output = resolve(process.env.COMPAT_RESULT_DIR ?? 'compat-result');
   await mkdir(output, { recursive: true });
   const result = { fingerprint: c.fingerprint, version: c.version, target: c.target, commit: c.commit,
-    plugin: c.plugin, validation: c.validation, status: 'infrastructure-error', stage: 'prepare', checkedAt: new Date().toISOString(),
+    plugin: c.plugin, validation: c.validation, entrypoint: c.entrypoint, probe: c.probe,
+    status: 'infrastructure-error', stage: 'prepare', checkedAt: new Date().toISOString(),
     isolatedDataRemoved: false, suites: [] };
   // Windows TEMP may use an 8.3 alias. One canonical path prevents duplicate
   // native module/Service identities across CLI, Loader and child fixtures.
@@ -205,16 +206,20 @@ async function main() {
       version: metadata.version, bundleActivated: profile.dsh?.profile?.bundles?.includes(metadata.name) === true };
     assert.ok(result.install.passed);
     assert.ok(result.install.bundleActivated);
-    const legacyTgz = join(lab, 'legacy.tgz');
-    await download('https://github.com/08mamba24/dsh-team-presets/releases/download/v0.5.0-rc.6/dsh-subagent-live-rc2-local-0.5.0-rc.6.tgz',
-      legacyTgz, '2cf65d1b843ead3b5fc051df2f1b6f8027022c4ecabb1d9d0375173cfd47f03d');
-    await run(process.platform === 'win32' ? join(env.SystemRoot, 'System32', 'tar.exe') : '/usr/bin/tar',
-      ['-xzf', legacyTgz, '-C', join(lab, 'legacy')], { env, cwd: lab });
+    if (suitesFor(c.version).includes('legacy-changed')) {
+      const legacyTgz = join(lab, 'legacy.tgz');
+      await download('https://github.com/08mamba24/dsh-team-presets/releases/download/v0.5.0-rc.6/dsh-subagent-live-rc2-local-0.5.0-rc.6.tgz',
+        legacyTgz, '2cf65d1b843ead3b5fc051df2f1b6f8027022c4ecabb1d9d0375173cfd47f03d');
+      await run(process.platform === 'win32' ? join(env.SystemRoot, 'System32', 'tar.exe') : '/usr/bin/tar',
+        ['-xzf', legacyTgz, '-C', join(lab, 'legacy')], { env, cwd: lab });
+    }
     stage = 'native';
     const suites = [ ['admission', 'accept-native-admission.mjs'], ['store', 'accept-native-replacement-store.mjs'],
-      ['addressing', 'probe-native-team-addressing.mjs'], ['replacement', 'accept-native-replacement.mjs'],
+      ['addressing', 'probe-native-team-addressing.mjs'], ['role-tools', 'probe-native-role-tools.mjs'],
+      ['multi-role', 'accept-native-multi-role.mjs'], ['replacement', 'accept-native-replacement.mjs'],
       ['legacy-changed', 'accept-native-replacement.mjs', join(lab, 'legacy', 'package')],
-      ['legacy-unchanged', 'accept-native-replacement.mjs', join(lab, 'legacy', 'package'), 'unchanged'] ];
+      ['legacy-unchanged', 'accept-native-replacement.mjs', join(lab, 'legacy', 'package'), 'unchanged'] ]
+      .filter(([name]) => suitesFor(c.version).includes(name));
     for (const [name, script, ...extra] of suites) {
       const receipt = join(output, name + '.json');
       const harness = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', script);
@@ -224,7 +229,8 @@ async function main() {
       await requireProof(executed, evidence, sourceHead, receipt, 'native', name, harness);
       assert.ok(evidence.checks.length > 0 && evidence.checks.every(check => check.passed === true));
       result.suites.push({ name, passed: true, checks: evidence.checks.length,
-        sourceHead: evidence.sourceHead, receiptSha256: await hashFile(receipt), harnessSha256: await hashFile(harness) });
+        sourceHead: evidence.sourceHead, receiptSha256: await hashFile(receipt), harnessSha256: await hashFile(harness),
+        ...(evidence.migrationCoverage ? { migrationCoverage: evidence.migrationCoverage } : {}) });
       if (name === 'addressing') {
         result.classificationChecks = [];
         for (const [label, fault, expected] of CLASSIFICATION_PROBES) {
@@ -256,6 +262,12 @@ async function main() {
     stage = 'uninstall';
     await cliRun('uninstall', ['remove', 'dsh-subagent-live-rc2-local']);
     result.status = 'verified'; result.stage = 'complete';
+    result.nativeChecksPassed = true;
+    result.migrationCoverage = migrationCoverageFor(c.version);
+    if (result.migrationCoverage.status !== 'verified') {
+      result.status = 'needs-review'; result.candidateChecksPassed = true;
+      result.reason = 'Native core checks passed; cross-version legacy migration remains not verified';
+    }
   } catch (error) {
     result.status = error.compatibilityFailure === true ? 'incompatible' : 'infrastructure-error';
     if (error.failureProof) result.failureProof = error.failureProof;
