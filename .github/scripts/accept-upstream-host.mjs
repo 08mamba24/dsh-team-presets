@@ -9,7 +9,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { classifyProbe, failureAssertions, CLASSIFICATION_PROBES, suitesFor, migrationCoverageFor, legacyMigrationSuites, REVIEWED_INSTALLERS } from './upstream-contract.mjs';
 
-import { bindPackage, cachedControl, claimApplication, hashFile, isVerifiedMigration,
+import { bindPackage, cachedControl, claimApplication, hashFile, isVerifiedMigration, isMigrationFailure, MIGRATION_SCENARIOS,
   LEGACY_SHA256, prepareMigration } from './host-migration.mjs';
 export { hashFile };
 
@@ -366,11 +366,14 @@ async function main() {
       result.isolatedDataRemoved = true;
       if (result.status === 'verified' && c.version === '0.3.0-rc.1') {
         assert.ok(isVerifiedMigration(result.migrationCoverage, result), 'Incomplete migration receipt');
+      } else if (result.status === 'incompatible' && MIGRATION_SCENARIOS.includes(result.failureProof?.suite)) {
+        assert.ok(isMigrationFailure(result.failureProof, result), 'Incomplete migration failure proof');
       }
     } catch {
       result.status = 'infrastructure-error';
       result.reason = result.isolatedDataRemoved ? 'Incomplete migration receipt' : 'Isolated cleanup failed';
       delete result.migrationCoverage;
+      delete result.failureProof;
     }
     await writeFile(join(output, 'result.json'), JSON.stringify(publicReceipt(result), null, 2) + '\n', { flag: 'wx' });
     console.log(JSON.stringify({ target: result.target, version: result.version, status: result.status, stage: result.stage, migrationDiagnostic: result.migrationDiagnostic }));

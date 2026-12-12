@@ -26,8 +26,10 @@ function fixture(target) {
     installerSha256: hash('new-installer'), executableSha256: hash('new') };
   const scenarios = MIGRATION_SCENARIOS.map((name, i) => ({ name, legacySha256: LEGACY_SHA256[name],
     settingsCount: 1, sessionCount: 3, dataSha256: hash(i), recordSha256: hash(i+3),
-    seedReceiptSha256: hash(i+6), upgradeReceiptSha256: hash(i+9), harnessSha256: hash(i+12), checks: i === 2 ? 6 : 14 }));
+    seedReceiptSha256: hash(i+6), upgradeReceiptSha256: hash(i+9), harnessSha256: hash(i === 2 ? 'multi-role' : 'replacement'), checks: i === 2 ? 6 : 14 }));
   return { target, ...upgrade, pluginSha256: hash('tgz'), isolatedDataRemoved: true,
+    suites: ['replacement', 'multi-role'].map(name => ({ name, passed: true, sourceHead: 'tgz-sha256:' + hash('tgz'),
+      receiptSha256: hash(name + '-receipt'), harnessSha256: hash(name) })),
     migrationCoverage: { status: 'verified', suites: [...MIGRATION_SCENARIOS], sourceHead: 'tgz-sha256:' + hash('tgz'),
       seed, upgrade, scenarios } };
 }
@@ -140,4 +142,54 @@ test('phase diagnostics retain the fault location without copying session or err
   assert.deepEqual(summary, { phase: 'upgrade', scenario: 'rc7-multi-role', exitCode: 1, timedOut: false,
     step: 'cleanup', failedCheck: 2, code: 'ERR_ASSERTION' });
   assert.equal(migrationDiagnostic('seed', 'rc6-changed', outcome, undefined).step, 'missing-receipt');
+});
+
+test('legacy upgrades use the matching harness and receipts independent of all core probes', () => {
+  const raw = fixture('win-x64');
+  const [replacement, multi] = raw.suites;
+  for (const mutate of [
+    rows => { rows[2].harnessSha256 = replacement.harnessSha256; },
+    rows => { rows[0].harnessSha256 = multi.harnessSha256; },
+    rows => { rows[1].harnessSha256 = hash('unknown'); },
+    rows => { rows[2].upgradeReceiptSha256 = multi.receiptSha256; },
+    rows => { rows[1].seedReceiptSha256 = replacement.receiptSha256; },
+  ]) {
+    const coverage = structuredClone(raw.migrationCoverage);
+    mutate(coverage.scenarios);
+    assert.equal(isVerifiedMigration(coverage, raw), false);
+  }
+  raw.suites.pop();
+  assert.equal(isVerifiedMigration(raw.migrationCoverage, raw), false);
+});
+
+test('native migration failure requires a proven upgrade from the specific legacy seed', async () => {
+  const { isMigrationFailure } = await import('../.github/scripts/host-migration.mjs');
+  for (const target of ['mac-arm64', 'win-x64']) {
+    const { migrationCoverage: c, ...raw } = fixture(target);
+    for (const { name, checks, ...scenario } of c.scenarios) {
+      const proof = { stage: 'native', suite: name, sourceHead: c.sourceHead,
+        receiptSha256: scenario.upgradeReceiptSha256, harnessSha256: scenario.harnessSha256,
+        migration: { phase: 'upgrade', scenario: name, sourceHead: c.sourceHead,
+          seed: c.seed, upgrade: c.upgrade, ...scenario } };
+      assert.equal(isMigrationFailure(proof, raw), true);
+      for (const mutate of [
+        p => { delete p.migration; }, p => { delete p.migration.seed; }, p => { delete p.migration.upgrade; },
+        p => { p.migration.phase = 'seed'; }, p => { p.migration.scenario = 'other'; },
+        p => { p.migration.sourceHead = 'other'; }, p => { p.sourceHead = 'other'; },
+        p => { p.migration.upgrade.executableSha256 = hash('other'); },
+        p => { p.migration.seed.archiveSha256 = hash('other'); }, p => { delete p.migration.seedReceiptSha256; },
+        p => { p.migration.dataSha256 = p.migration.recordSha256; }, p => { p.migration.sessionCount = 2; },
+        p => { p.migration.legacySha256 = hash('other'); },
+        p => { p.harnessSha256 = p.migration.harnessSha256 = hash('other'); },
+        p => { p.receiptSha256 = p.migration.upgradeReceiptSha256 = raw.suites[1].receiptSha256; },
+        p => { p.receiptSha256 = hash('other'); },
+      ]) {
+        const bad = structuredClone(proof);
+        mutate(bad);
+        assert.equal(isMigrationFailure(bad, raw), false);
+      }
+      assert.equal(isMigrationFailure(proof, { ...raw, isolatedDataRemoved: false }), false);
+      assert.equal(isMigrationFailure(proof, { ...raw, migrationDiagnostic: { phase: 'seed' } }), false);
+    }
+  }
 });

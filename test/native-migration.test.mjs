@@ -5,9 +5,45 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { migrationAssertions, migrationRecord, verifyRestoredTeam } from '../scripts/native-migration.mjs';
+import { migrationAssertions, migrationRecord, verifyRestoredTeam, verifyRetiredTurn } from '../scripts/native-migration.mjs';
 
 const sourceHead = 'a'.repeat(40);
+
+test('a revoked member must receive this probe, finish blocked and settle even when delivery is delayed', async () => {
+  const root = { session: { id: 'root' } }, childId = 'old', text = 'retired probe';
+  const inbox = (seq, sender = 'root', message = text) => ({ seq, type: 'agent/inbox/spliced', data: {
+    inserted: [{ source: { senderSessionId: sender }, content: [{ type: 'text', text: message }] }],
+  } });
+  const end = (seq, kind = 'blocked') => ({ seq, type: 'turn/end', data: { reason: { kind } } });
+  const attempt = async frames => {
+    let events = [inbox(1), end(2)], sent = false, busy;
+    const ctx = { agents: { get: () => busy }, subagents: { async sendMessage(agent, id, blocks) {
+      assert.equal(agent, root);
+      assert.equal(id, childId);
+      assert.deepEqual(blocks, [{ type: 'text', text }]);
+      sent = true;
+    } } };
+    await verifyRetiredTurn({ ctx, root, childId, text, ownSessionEvents: async () => [...events],
+      async pollReplacement(signal, timeoutMs, inspect, code) {
+        assert.ok(sent);
+        for (const frame of frames) {
+          events.push(...frame.events);
+          busy = frame.busy;
+          if (await inspect() !== undefined) return frame;
+        }
+        throw new Error(code);
+      } });
+    return events.at(-1).seq;
+  };
+  assert.equal(await attempt([{ events: [] }, { events: [inbox(3)] }, { events: [end(4)], busy: {} },
+    { events: [{ seq: 5, type: 'session/end-seed' }] }]), 5);
+  for (const events of [[], [inbox(3)], [end(3)], [end(3), inbox(4)], [inbox(3, 'other'), end(4)],
+    [inbox(3, 'root', 'another message'), end(4)]]) {
+    await assert.rejects(attempt([{ events }]), /RETIRED_RESUME_NOT_SETTLED/);
+  }
+  await assert.rejects(attempt([{ events: [inbox(3), end(4, 'completed')] }]), /blocked/);
+});
+
 function handoff() {
   const members = { implementer: randomUUID(), reviewer: randomUUID() };
   const ROOT = 'session-' + randomUUID();

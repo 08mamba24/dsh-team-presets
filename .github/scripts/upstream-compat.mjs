@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MIGRATION_SCENARIOS, isVerifiedMigration } from './host-migration.mjs';
+import { MIGRATION_SCENARIOS, isVerifiedMigration, isMigrationFailure } from './host-migration.mjs';
 import { REVIEWED_INSTALLERS, LEGACY_MIGRATION_SUITES, legacyMigrationSuites, contractExportsFor, NPM_CHECKS, suitesFor, migrationCoverageFor, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
 
 export const UPSTREAM = 'deepseek-ai/deepseek-harness';
@@ -138,9 +138,13 @@ export function shouldProbe(last, fp, now = Date.now(), force = false) {
     || last.status === 'infrastructure-error' && now - Date.parse(last.checkedAt) >= 6 * 3600_000;
 }
 
+function invalidResult(c, reason) {
+  return { fingerprint: c.fingerprint, version: c.version, target: c.target,
+    status: 'infrastructure-error', stage: 'receipt', reason, checkedAt: new Date().toISOString() };
+}
+
 export function normalizeResult(c, raw) {
-  const invalid = reason => ({ fingerprint: c.fingerprint, version: c.version, target: c.target,
-    status: 'infrastructure-error', stage: 'receipt', reason, checkedAt: new Date().toISOString() });
+  const invalid = reason => invalidResult(c, reason);
   const statuses = ['verified', 'needs-review', 'incompatible', 'infrastructure-error'];
   if (!raw || raw.fingerprint !== c.fingerprint || raw.target !== c.target || raw.version !== c.version
     || raw.commit !== c.commit || raw.validation !== c.validation || !samePlugin(raw.plugin, c.plugin)
@@ -178,7 +182,7 @@ export function normalizeResult(c, raw) {
     const apiAssertions = failureAssertions(raw.contract);
     const valid = proof && proof.stage === raw.stage && (proof.stage === 'contract' && proof.suite === 'contract'
       || proof.stage === 'native' && (suiteNames.includes(proof.suite)
-        || c.version === '0.3.0-rc.1' && MIGRATION_SCENARIOS.includes(proof.suite)))
+        || c.version === '0.3.0-rc.1' && MIGRATION_SCENARIOS.includes(proof.suite) && isMigrationFailure(proof, raw)))
       && proof.sourceHead === sourceHead && DIGEST.test(proof.receiptSha256 ?? '')
       && DIGEST.test(proof.harnessSha256 ?? '')
       && Array.isArray(proof.assertions) && proof.assertions.length > 0 && proof.assertions.every(isFailureAssertion)
@@ -248,6 +252,18 @@ function samePlugin(a, b) {
   return a?.kind === b?.kind && a?.repo === b?.repo && a?.commit === b?.commit
     && SHA.test(a?.commit ?? '') && (b?.kind === 'source' || b?.kind === 'release'
       && a.tag === b.tag && a.url === b.url && a.sha256 === b.sha256);
+}
+
+// A migration receipt is produced on the same runner as the exact lane's
+// control. Compare the independent identities again when reading cached state.
+function matchesSeedControl(result, control) {
+  const seed = result?.status === 'incompatible' ? result.failureProof?.migration?.seed : result?.migrationCoverage?.seed;
+  if (!seed) return true; // Missing required seed evidence is rejected by normalizeResult.
+  return control?.version === BASELINE.version && control.commit === BASELINE.commit
+    && control.entrypoint === result.entrypoint && control.target === result.target && control.probe === 'desktop'
+    && control.validation === result.validation && samePlugin(control.plugin, result.plugin)
+    && control.pluginSha256 === result.pluginSha256 && control.isolatedDataRemoved === true
+    && ['installerSha256', 'archiveSha256', 'executableSha256'].every(key => seed[key] === control[key]);
 }
 
 function verifiedFor(result, expected, target, control = false) {
@@ -344,9 +360,11 @@ export async function publishVersion(api, repo, state, issues) {
   if (!matches.length && issues.some(i => i.title === title)) fail('Existing version Issue has no verifiable managed state');
   const npmReady = !state.entrypoints || interfacesFor(state.entrypoints.published, 'published');
   const currentReady = !state.entrypoints || interfacesFor(state.entrypoints.current, 'current')
-    && TARGETS.every(t => sourceChecksFor(state.entrypoints.current, t) && sourceChecksFor(state.entrypoints.current, t, true));
+    && TARGETS.every(t => sourceChecksFor(state.entrypoints.current, t) && sourceChecksFor(state.entrypoints.current, t, true)
+      && matchesSeedControl(state.entrypoints.current.observations[t], state.entrypoints.current.controls[t]));
   const closed = npmReady && currentReady && state.expected?.version === state.version && TARGETS.every(t =>
-    verifiedFor(state.observations[t], state.expected, t) && verifiedFor(state.controls?.[t], state.expected, t, true));
+    verifiedFor(state.observations[t], state.expected, t) && verifiedFor(state.controls?.[t], state.expected, t, true)
+      && matchesSeedControl(state.observations[t], state.controls[t]));
   let issue = matches[0];
   if (!issue) issue = await api(`repos/${repo}/issues`, { method: 'POST', body: { title, body } });
   const wanted = closed ? 'closed' : 'open';
@@ -559,10 +577,18 @@ export function normalizeNpmResult(c, raw) {
 /** Merge only the planned identity into its own report lane. */
 export function applyPlanResults(plan, raw, runUrl) {
   const touched = new Set(), results = [];
-  for (const c of [...plan.cases, ...(plan.npmCases ?? [])]) {
+  const cases = [...plan.cases, ...(plan.npmCases ?? [])];
+  const normalized = new Map(cases.map(c => {
     const matches = raw.filter(r => r.fingerprint === c.fingerprint);
-    const result = c.probe === 'npm' ? normalizeNpmResult(c, matches.length === 1 ? matches[0] : undefined)
-      : normalizeResult(c, matches.length === 1 ? matches[0] : undefined);
+    const receipt = matches.length === 1 ? matches[0] : undefined;
+    return [c.fingerprint, c.probe === 'npm' ? normalizeNpmResult(c, receipt) : normalizeResult(c, receipt)];
+  }));
+  for (const c of cases) {
+    let result = normalized.get(c.fingerprint);
+    if (!c.control && c.probe === 'desktop' && c.version === '0.3.0-rc.1') {
+      const control = plan.states[c.version].entrypoints[c.entrypoint].expected.controls[c.target];
+      if (!matchesSeedControl(result, normalized.get(control))) result = invalidResult(c, 'Migration seed differs from rc.5 control');
+    }
     Object.assign(result, { commit: c.commit, source: c.source, plugin: c.plugin, artifact: c.artifact,
       validation: c.validation, entrypoint: c.entrypoint, probe: c.probe, runUrl });
     results.push(result);

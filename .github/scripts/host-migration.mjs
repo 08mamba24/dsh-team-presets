@@ -7,7 +7,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as zlib from 'node:zlib';
-import { REVIEWED_INSTALLERS, classifyProbe } from './upstream-contract.mjs';
+import { REVIEWED_INSTALLERS, LEGACY_MIGRATION_SUITES, classifyProbe } from './upstream-contract.mjs';
 import { REVIEWED_HOSTS } from '../../src/host-support.js';
 import { migrationAssertions, migrationRecord } from '../../scripts/native-migration.mjs';
 
@@ -28,28 +28,61 @@ export async function hashFile(path, algorithm = 'sha256', encoding = 'hex') {
   return hash.digest(encoding);
 }
 
-export function isVerifiedMigration(c, result) {
+// Both a successful migration and a product assertion need a validated old
+// profile and the corresponding native harness running on the new host.
+function migrationEvidence(c, result) {
   const hashes = archives(result?.target);
   if (!hashes || result.version !== CURRENT || result.isolatedDataRemoved !== true
-    || !digest(result.pluginSha256) || c?.status !== 'verified' || c.sourceHead !== 'tgz-sha256:' + result.pluginSha256
+    || !digest(result.pluginSha256) || c?.sourceHead !== 'tgz-sha256:' + result.pluginSha256
     || c.seed?.version !== OLD || c.seed.archiveSha256 !== hashes[OLD] || !digest(c.seed.executableSha256)
     || c.seed.installerSha256 !== REVIEWED_INSTALLERS[result.target].sha256
     || c.upgrade?.version !== CURRENT || c.upgrade.archiveSha256 !== hashes[CURRENT]
     || !['archiveSha256', 'executableSha256', 'installerSha256'].every(k => digest(result[k]) && c.upgrade[k] === result[k])
-    || !Array.isArray(c.suites) || !Array.isArray(c.scenarios)
-    || c.suites.length !== MIGRATION_SCENARIOS.length || c.scenarios.length !== MIGRATION_SCENARIOS.length) return false;
-  const seen = new Set();
-  return MIGRATION_SCENARIOS.every((name, i) => {
-    const scenario = c.scenarios[i];
-    if (c.suites[i] !== name || scenario?.name !== name || scenario.legacySha256 !== LEGACY_SHA256[name]
-      || scenario.settingsCount !== 1 || scenario.sessionCount !== 3 || !digest(scenario.harnessSha256)
-      || !Number.isSafeInteger(scenario.checks) || scenario.checks < minChecks(name)) return false;
+    || !Array.isArray(result.suites)) return;
+  const core = result.suites.filter(s => !LEGACY_MIGRATION_SUITES.includes(s?.name));
+  const harnesses = ['replacement', 'multi-role'].map(name => {
+    const matches = core.filter(s => s?.name === name);
+    const [probe] = matches;
+    if (matches.length === 1 && probe.passed === true && probe.sourceHead === c.sourceHead
+      && digest(probe.receiptSha256) && digest(probe.harnessSha256)) return probe.harnessSha256;
+  });
+  if (!harnesses.every(digest) || harnesses[0] === harnesses[1]) return;
+  const seen = new Set(core.map(s => s?.receiptSha256));
+  if (Array.isArray(result.classificationChecks)) {
+    for (const check of result.classificationChecks) seen.add(check?.receiptSha256);
+  }
+  return (name, scenario) => {
+    const harness = harnesses[name === 'rc7-multi-role' ? 1 : 0];
+    if (scenario?.legacySha256 !== LEGACY_SHA256[name] || scenario.settingsCount !== 1
+      || scenario.sessionCount !== 3 || scenario.harnessSha256 !== harness) return false;
     for (const key of ['dataSha256', 'recordSha256', 'seedReceiptSha256', 'upgradeReceiptSha256']) {
       if (!digest(scenario[key]) || seen.has(scenario[key])) return false;
       seen.add(scenario[key]);
     }
     return true;
+  };
+}
+
+export function isVerifiedMigration(c, result) {
+  const verify = migrationEvidence(c, result);
+  if (!verify || c.status !== 'verified' || !Array.isArray(c.suites) || !Array.isArray(c.scenarios)
+    || c.suites.length !== MIGRATION_SCENARIOS.length || c.scenarios.length !== MIGRATION_SCENARIOS.length) return false;
+  return MIGRATION_SCENARIOS.every((name, i) => {
+    const scenario = c.scenarios[i];
+    return c.suites[i] === name && scenario?.name === name && Number.isSafeInteger(scenario.checks)
+      && scenario.checks >= minChecks(name) && verify(name, scenario);
   });
+}
+
+export function isMigrationFailure(proof, result) {
+  const c = proof?.migration, verify = migrationEvidence(c, result);
+  if (!verify || proof.stage !== 'native' || !MIGRATION_SCENARIOS.includes(proof.suite)
+    || c.phase !== 'upgrade' || c.scenario !== proof.suite || c.sourceHead !== proof.sourceHead
+    || c.harnessSha256 !== proof.harnessSha256 || c.upgradeReceiptSha256 !== proof.receiptSha256) return false;
+  const diagnostic = result.migrationDiagnostic;
+  if (diagnostic !== undefined && (diagnostic?.phase !== c.phase || diagnostic.scenario !== c.scenario
+    || diagnostic.step !== 'validate' || diagnostic.exitCode !== 1 || diagnostic.timedOut !== false)) return false;
+  return verify(proof.suite, c);
 }
 
 // mkdir is the exclusive claim. Never clean a pathname based on an earlier
@@ -228,7 +261,17 @@ export async function prepareMigration({ lab, target, sourceHead, plugin, checkP
           assert.equal(await hashFile(path), scenario.recordSha256, 'Handoff changed during upgrade');
           assertBinding(receipt.migration, phase, scenario, host);
           assert.ok(!outcome.timedOut && outcome.signal === null && outcome.code === (receipt.passed ? 0 : 1));
-          await requireProof(outcome, receipt, sourceHead, receiptPath, 'native', name, harness);
+          try {
+            await requireProof(outcome, receipt, sourceHead, receiptPath, 'native', name, harness);
+          } catch (error) {
+            if (error.compatibilityFailure && error.failureProof) {
+              // The supervisor owns these fields. No child payloads, paths or profile contents are copied.
+              const { name: scenarioName, ...seedEvidence } = scenario;
+              error.failureProof.migration = { phase, scenario: scenarioName, sourceHead, seed: coverage.seed,
+                upgrade: host, ...seedEvidence, upgradeReceiptSha256: sha(bytes) };
+            }
+            throw error;
+          }
           scenario.checks = receipt.checks.length;
         }
         assertPhase(receipt, phase, scenario, host);

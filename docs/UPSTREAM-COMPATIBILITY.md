@@ -141,12 +141,22 @@ official rc.1 executable against the same data with the installed plugin for thi
 entrypoint. The checks cover identity, task ownership, default policy, permission
 revocation and cold continuation. Fixture failures, missing receipts, invalid
 host identities and failed cleanup are infrastructure errors. A source-bound
-business assertion from the upgrade can establish a migration failure.
+business assertion from the upgrade can establish a migration failure only with
+the corresponding seed proof, both Host identities, a bound upgrade receipt
+and the native failure proof. A missing seed or wrong executable keeps the
+result at `infrastructure-error`.
 
 The reporter validates `migrationCoverage` against both installer, executable
 and app.asar identities and the installed TGZ. Each scenario records the old
 package digest, data and handoff digests, counts, harness and both phase receipt
-digests. The two rc.6 upgrades also supply the `legacy-changed` and
+digests. Each phase receipt must be distinct from the core receipts. The rc.6
+scenarios use the replacement harness digest and rc.7 uses the multi-role
+harness digest. The seed installer, executable and archive must match the
+separate rc.5 control for the same entrypoint and platform. The control and the
+upgrade must also use identical TGZ bytes. The reporter checks those identities
+when collecting results and again before closing an Issue.
+
+The two rc.6 upgrades also supply the `legacy-changed` and
 `legacy-unchanged` suite receipts for existing summary readers. Both summaries
 must agree. Older six-suite rc.1 records with explicit `not-verified` migration
 coverage remain pending. Missing or inconsistent evidence cannot close the
