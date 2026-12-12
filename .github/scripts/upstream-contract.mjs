@@ -1,3 +1,13 @@
+// Original reviewed distributions are separate regression controls.
+export const REVIEWED_INSTALLERS = {
+  'mac-arm64': { format: 'dmg',
+    url: 'https://download.deepseek.com/dsh-desk/bin/mac-arm64/deepseek-harness-0.2.2-rc.5-mac-arm64.dmg',
+    sha256: '9f0c4406ce97f0cdd3862ba1e70a085b422dbeb1390fdeb8a6e810c38b0a8ffd' },
+  'win-x64': { format: 'exe',
+    url: 'https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-0.2.2-rc.5-win-x64.exe',
+    sha256: '013e28bc8c714749331308386d814108336851914d243aa6bcfd14de1ab30923' },
+};
+
 export const CONTRACT_EXPORTS = {
   cordis: ['Context'],
   'dsh-scope': ['createScope', 'scopeOf', 'scopeParentOf'],
@@ -34,6 +44,15 @@ export function contractExportsFor(version) {
 export const NPM_CHECKS = ['plugin-entries', 'role-tool-catalog', 'native-member-list'];
 export const SUITE_NAMES = ['admission', 'store', 'addressing', 'role-tools', 'multi-role', 'replacement', 'legacy-changed', 'legacy-unchanged'];
 export const LEGACY_MIGRATION_SUITES = ['legacy-changed', 'legacy-unchanged'];
+// Preserve the legacy suite names consumed by existing summary readers.
+export function legacyMigrationSuites(coverage) {
+  return LEGACY_MIGRATION_SUITES.map(name => {
+    const scenario = coverage.scenarios.find(s => s.name === name.replace('legacy-', 'rc6-'));
+    return { name, passed: true, checks: scenario.checks, sourceHead: coverage.sourceHead,
+      receiptSha256: scenario.upgradeReceiptSha256, harnessSha256: scenario.harnessSha256 };
+  });
+}
+
 export function suitesFor(version) {
   return version === '0.2.2-rc.5' ? SUITE_NAMES : SUITE_NAMES.filter(name => !LEGACY_MIGRATION_SUITES.includes(name));
 }

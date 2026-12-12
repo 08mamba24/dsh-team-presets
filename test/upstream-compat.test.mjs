@@ -678,3 +678,186 @@ test('a rc.1 branch push plans only rc.1 plus rc.5 controls even with older rele
   assert.equal(plan.npmCases.length, 3);
   assert.ok(plan.npmCases.every(c => c.version === '0.3.0-rc.1'));
 });
+
+test('migration refs select exactly one release, with no fallback to the historical matrix', async () => {
+  const prefix = 'refs/heads/compat/migration/dsh-v';
+  const trigger = { eventName: 'push', ref: prefix + '0.3.0-rc.1' };
+  const tag = monitor.upstreamTagForTrigger(trigger);
+  assert.equal(tag, 'dsh-v0.3.0-rc.1');
+  assert.equal(monitor.upstreamTagForTrigger({ ...trigger, tag: 'dsh-v0.2.2-rc.5' }), 'dsh-v0.2.2-rc.5');
+  for (const eventName of ['schedule', 'workflow_dispatch', 'pull_request']) {
+    assert.equal(monitor.upstreamTagForTrigger({ ...trigger, eventName }), undefined);
+  }
+  for (const suffix of ['', '0.3.0-rc.2', '0.2.2-rc.5', '0.3.0-rc.1/extra', '0.3.0-rc.1?tag=all', 'latest', '0.3.0-rc.1\n']) {
+    assert.throws(() => monitor.upstreamTagForTrigger({ ...trigger, ref: prefix + suffix }));
+  }
+  const plan = await migrationPlan(tag);
+  assert.deepEqual(Object.keys(plan.states), ['0.3.0-rc.1']);
+  assert.equal(plan.plugins.candidate.commit, candidateSha);
+  assert.equal(plan.plugins.current.commit, currentSha);
+  assert.deepEqual(plan.cases.map(c => c.version), [...Array(6).fill('0.3.0-rc.1'), ...Array(6).fill(BASELINE.version)]);
+  assert.deepEqual(plan.npmCases.map(c => c.version), Array(3).fill('0.3.0-rc.1'));
+});
+
+async function migrationPlan(tag = 'dsh-v0.3.0-rc.1') {
+  const sourceApi = planApi();
+  const api = async path => {
+    if (path.startsWith('repos/deepseek-ai/deepseek-harness/releases?')) {
+      return ['0.2.2-rc.5', '0.2.3-alpha.2', '0.3.0-rc.1'].map(version => ({ tag_name: 'dsh-v' + version }));
+    }
+    if (path.endsWith('/commits/dsh-v0.3.0-rc.1')) return { sha: monitor.REVIEWED_SOURCE_COMMITS['0.3.0-rc.1'] };
+    return sourceApi(path);
+  };
+  return makePlan({ api, repo: 'owner/repo', pluginRef: candidateSha, tag,
+    feedReader: async target => parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1').replaceAll('mac-arm64', target)
+      .replaceAll('.zip', target === 'win-x64' ? '.exe' : '.zip'), target) });
+}
+
+test('each rc.1 canary shares just its own baseline download without merging result identities', async () => {
+  const { cases } = await migrationPlan();
+  const matrix = monitor.canaryMatrix(cases);
+  assert.equal(matrix.length, 6);
+  assert.deepEqual(matrix.flatMap(c => [c.fingerprint, c.baselineCase.fingerprint]).sort(), cases.map(c => c.fingerprint).sort());
+  for (const c of matrix) {
+    assert.equal(c.version, '0.3.0-rc.1');
+    assert.equal(c.baselineCase.version, BASELINE.version);
+    assert.equal(c.baselineCase.target, c.target);
+    assert.equal(c.baselineCase.entrypoint, c.entrypoint);
+    assert.deepEqual(c.baselineCase.plugin, c.plugin);
+    assert.equal(fingerprint(c), c.fingerprint);
+    assert.equal(fingerprint(c.baselineCase), c.baselineCase.fingerprint);
+  }
+  const unpaired = cases.filter(c => c.control || c.target === 'win-x64');
+  const partial = monitor.canaryMatrix(unpaired);
+  assert.equal(partial.filter(c => c.control).length, 3);
+  assert.ok(partial.every(c => c.target === 'win-x64' ? !!c.baselineCase : c.control));
+  const other = cases.map(c => c.control ? c : { ...c, version: '0.2.3-alpha.2' });
+  assert.deepEqual(monitor.canaryMatrix(other), other);
+  const mixed = [...other.filter(c => !c.control), ...cases];
+  assert.equal(monitor.canaryMatrix(mixed).filter(c => c.baselineCase).length, 6);
+  assert.equal(monitor.canaryMatrix(mixed).length, 12);
+  const wrongCheckout = cases.map(c => c.control ? { ...c, plugin: { ...c.plugin, commit: 'f'.repeat(40) } } : c);
+  assert.deepEqual(monitor.canaryMatrix(wrongCheckout), wrongCheckout);
+  assert.deepEqual(monitor.canaryMatrix(cases.filter(c => c.control)), cases.filter(c => c.control));
+});
+
+test('migration CI checks both harnesses, reuses local control bytes and uploads only structured Host results', async () => {
+  const yaml = await readFile('.github/workflows/upstream-compat.yml', 'utf8');
+  const source = await readFile('.github/scripts/upstream-compat.mjs', 'utf8');
+  for (const path of ['test/host-migration.test.mjs', 'test/native-migration.test.mjs']) {
+    assert.ok(yaml.split('\n').filter(line => line.includes('paths:') && line.includes(path)).length === 2);
+    assert.ok(yaml.split('\n').some(line => line.includes('node --test') && line.includes(path)));
+    assert.ok(source.includes("'" + path + "'"));
+  }
+  for (const path of ['.github/scripts/host-migration.mjs', 'scripts/native-migration.mjs', 'src/host-support.js', 'src/config.js']) {
+    assert.ok(source.includes("'" + path + "'"));
+  }
+  const canary = yaml.split('  canary:\n')[1].split('  npm:\n')[0];
+  assert.match(canary, /node-version: '24\.22\.3'/);
+  assert.match(canary, /toJSON\(matrix\.baselineCase\)/);
+  assert.match(canary, /steps\.baseline\.outcome == 'failure'/);
+  assert.equal(canary.match(/COMPAT_CONTROL_CACHE:/g)?.length, 2);
+  assert.match(canary, /compat-result\/result\.json/);
+  assert.match(canary, /compat-control\/result\.json/);
+  assert.match(canary, /name: compat-result-.*matrix\.baselineCase\.version.*-baseline/);
+  assert.match(yaml, /pattern: compat-result-\*\s+merge-multiple: false/);
+  assert.doesNotMatch(canary, /path: compat-result\/\s|GH_TOKEN|issues: write/);
+});
+
+test('only source-bound migration assertions against the exact rc.1 Host are product failures', () => {
+  const c = { ...observation, version: '0.3.0-rc.1', tag: 'dsh-v0.3.0-rc.1', commit: monitor.REVIEWED_SOURCE_COMMITS['0.3.0-rc.1'],
+    artifact: parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1'), 'mac-arm64') };
+  c.fingerprint = fingerprint(c);
+  const r = verified(c);
+  const failureProof = { stage: 'native', suite: 'rc6-unchanged', sourceHead: r.contract.sourceHead,
+    receiptSha256: hash, harnessSha256: hash,
+    assertions: [{ code: 'ERR_ASSERTION', message: 'Seed identity did not survive the upgrade' }] };
+  const failed = { ...r, status: 'incompatible', stage: 'native', failureProof };
+  assert.equal(normalizeResult(c, failed).status, 'incompatible');
+  for (const changes of [{ sourceHead: 'different' }, { suite: 'unknown' }, { receiptSha256: undefined },
+    { assertions: [{ code: 'EIO', message: 'Seed unavailable' }] }]) {
+    assert.equal(normalizeResult(c, { ...failed, failureProof: { ...failureProof, ...changes } }).status, 'infrastructure-error');
+  }
+  for (const changes of [{ install: undefined }, { isolatedDataRemoved: false }, { admission: 'unreviewed' }]) {
+    assert.equal(normalizeResult(c, { ...failed, ...changes }).status, 'infrastructure-error');
+  }
+  assert.equal(normalizeResult(observation, { ...verified(observation), status: 'incompatible',
+    stage: 'native', failureProof }).status, 'infrastructure-error');
+});
+
+async function migrated(c) {
+  const { REVIEWED_HOSTS } = await import('../src/host-support.js');
+  const { LEGACY_SHA256 } = await import('../.github/scripts/host-migration.mjs');
+  const { legacyMigrationSuites } = await import('../.github/scripts/upstream-contract.mjs');
+  const host = REVIEWED_HOSTS[c.target === 'win-x64' ? 'win32' : 'darwin'];
+  const h = i => i.toString(16).padStart(64, '0');
+  const r = { ...verified(c), stage: 'complete', nativeChecksPassed: true,
+    archiveSha256: host[c.version], executableSha256: h(20) };
+  const suites = ['rc6-changed', 'rc6-unchanged', 'rc7-multi-role'];
+  r.migrationCoverage = { status: 'verified', suites, sourceHead: r.contract.sourceHead,
+    seed: { version: BASELINE.version, archiveSha256: host[BASELINE.version],
+      installerSha256: REVIEWED_INSTALLERS[c.target].sha256, executableSha256: h(21) },
+    upgrade: { version: c.version, archiveSha256: r.archiveSha256,
+      installerSha256: r.installerSha256, executableSha256: r.executableSha256 },
+    scenarios: suites.map((name, i) => ({ name, legacySha256: LEGACY_SHA256[name],
+      settingsCount: 1, sessionCount: 3, dataSha256: h(i + 1), recordSha256: h(i + 4),
+      seedReceiptSha256: h(i + 7), upgradeReceiptSha256: h(i + 10), harnessSha256: h(i + 13), checks: i === 2 ? 6 : 14 })) };
+  r.suites.push(...legacyMigrationSuites(r.migrationCoverage));
+  return r;
+}
+
+test('verified migration binds both Hosts and all three distinct histories to the installed TGZ and cleanup', async () => {
+  const { cases } = await migrationPlan();
+  const c = cases.find(c => c.entrypoint === 'published' && !c.control);
+  const receipt = await migrated(c);
+  assert.equal(normalizeResult(c, receipt).status, 'verified');
+  assert.deepEqual(receipt.suites.map(s => s.name), SUITE_NAMES);
+  for (const alter of [
+    r => { r.stage = 'migration'; },
+    r => { delete r.nativeChecksPassed; },
+    r => { r.migrationCoverage.seed.version = c.version; },
+    r => { r.migrationCoverage.upgrade.executableSha256 = r.migrationCoverage.seed.executableSha256; },
+    r => { r.migrationCoverage.seed.archiveSha256 = r.archiveSha256; },
+    r => { r.migrationCoverage.sourceHead = 'tgz-sha256:' + 'd'.repeat(64); },
+    r => { r.migrationCoverage.scenarios.pop(); },
+    r => { r.migrationCoverage.scenarios[0].sessionCount = 0; },
+    r => { r.migrationCoverage.scenarios[0].dataSha256 = r.migrationCoverage.scenarios[1].dataSha256; },
+    r => { delete r.migrationCoverage.scenarios[2].seedReceiptSha256; },
+    r => { r.suites.at(-1).receiptSha256 = hash; },
+    r => { r.isolatedDataRemoved = false; },
+  ]) {
+    const bad = structuredClone(receipt);
+    alter(bad);
+    assert.equal(normalizeResult(c, bad).status, 'infrastructure-error', alter.toString());
+  }
+});
+
+test('only verified migrations on published and current can close rc.1, even when candidate passes', async () => {
+  const plan = await migrationPlan();
+  const receipts = await Promise.all(plan.cases.map(c => c.control ? verified(c) : migrated(c)));
+  applyPlanResults(plan, [...receipts, ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+  const state = plan.states['0.3.0-rc.1'];
+  const issueState = async () => {
+    const issue = await publishVersion(async (_path, { body }) => ({ number: 1, ...body }), 'owner/repo', state, []);
+    return issue.state;
+  };
+  for (const target of monitor.TARGETS) {
+    assert.equal(state.observations[target].status, 'verified');
+    for (const lane of ['current', 'candidate']) {
+      const r = state.entrypoints[lane].observations[target];
+      assert.equal(r.status, 'needs-review');
+      assert.equal(r.candidateChecksPassed, true);
+      assert.equal(r.migrationCoverage.status, 'verified');
+    }
+  }
+  assert.equal(await issueState(), 'closed');
+  const current = state.entrypoints.current.observations;
+  const good = current['win-x64'];
+  current['win-x64'] = { ...good, suites: good.suites.slice(0, 6), migrationCoverage: migrationCoverageFor(good.version) };
+  assert.equal(await issueState(), 'open');
+  current['win-x64'] = { ...good, stage: 'admission', suites: [], admission: 'unreviewed' };
+  assert.equal(await issueState(), 'open');
+  current['win-x64'] = good;
+  state.observations['win-x64'].status = 'incompatible';
+  assert.equal(await issueState(), 'open');
+});

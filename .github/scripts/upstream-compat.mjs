@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { contractExportsFor, NPM_CHECKS, suitesFor, migrationCoverageFor, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
+import { MIGRATION_SCENARIOS, isVerifiedMigration } from './host-migration.mjs';
+import { REVIEWED_INSTALLERS, LEGACY_MIGRATION_SUITES, legacyMigrationSuites, contractExportsFor, NPM_CHECKS, suitesFor, migrationCoverageFor, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
 
 export const UPSTREAM = 'deepseek-ai/deepseek-harness';
 export const BASELINE = { version: '0.2.2-rc.5', commit: '9c2670d3bce5275e0d1610272958121af87787bb' };
@@ -13,15 +14,7 @@ export const BASELINE = { version: '0.2.2-rc.5', commit: '9c2670d3bce5275e0d1610
 export const REVIEWED_SOURCE_COMMITS = { [BASELINE.version]: BASELINE.commit,
   '0.3.0-rc.1': 'bb6cdc38265d7e445b9ae6e18ff025cc918a9b87' };
 export const TARGETS = ['mac-arm64', 'win-x64'];
-// Original reviewed distributions are separate regression controls.
-export const REVIEWED_INSTALLERS = {
-  'mac-arm64': { format: 'dmg',
-    url: 'https://download.deepseek.com/dsh-desk/bin/mac-arm64/deepseek-harness-0.2.2-rc.5-mac-arm64.dmg',
-    sha256: '9f0c4406ce97f0cdd3862ba1e70a085b422dbeb1390fdeb8a6e810c38b0a8ffd' },
-  'win-x64': { format: 'exe',
-    url: 'https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-0.2.2-rc.5-win-x64.exe',
-    sha256: '013e28bc8c714749331308386d814108336851914d243aa6bcfd14de1ab30923' },
-};
+export { REVIEWED_INSTALLERS };
 const MARKER = /<!-- dsh-upstream-compat:v([12]) ([A-Za-z0-9+/=]+) -->/;
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -63,8 +56,11 @@ export function upstreamTagForTrigger({ tag, eventName, ref } = {}) {
     if (!version || VERSION.exec(version)?.[0] !== version) fail('Invalid explicit upstream tag');
     return tag;
   }
-  const prefix = 'refs/heads/compat/dsh-v';
-  if (eventName !== 'push' || typeof ref !== 'string' || !ref.startsWith(prefix)) return undefined;
+  if (eventName !== 'push' || typeof ref !== 'string') return undefined;
+  const migration = 'refs/heads/compat/migration/';
+  const prefix = ref.startsWith(migration) ? migration + 'dsh-v' : 'refs/heads/compat/dsh-v';
+  if (ref.startsWith(migration) && ref !== prefix + '0.3.0-rc.1') fail('Invalid migration branch');
+  if (!ref.startsWith(prefix)) return undefined;
   const version = ref.slice(prefix.length);
   if (!version || VERSION.exec(version)?.[0] !== version) fail('Invalid compatibility-branch upstream version');
   return 'dsh-v' + version;
@@ -110,6 +106,8 @@ async function validationDigest() {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const files = ['.github/scripts/upstream-compat.mjs', '.github/scripts/upstream-contract.mjs',
     '.github/workflows/upstream-compat.yml',
+    '.github/scripts/host-migration.mjs', 'scripts/native-migration.mjs',
+    'src/host-support.js', 'src/config.js', 'test/host-migration.test.mjs', 'test/native-migration.test.mjs',
     '.github/scripts/accept-upstream-host.mjs', '.github/scripts/inspect-upstream-runtime.mjs',
     'scripts/accept-native-admission.mjs', 'scripts/native-admission-check.mjs', 'scripts/native-error.mjs',
     'scripts/accept-native-replacement-store.mjs', 'scripts/probe-native-team-addressing.mjs',
@@ -117,6 +115,22 @@ async function validationDigest() {
     'scripts/accept-native-multi-role.mjs', 'scripts/native-runtime.mjs',
     '.github/scripts/accept-upstream-npm.mjs', 'scripts/probe-upstream-interfaces.mjs'];
   return digest(await Promise.all(files.map(async path => [path, digest(await readFile(join(root, path), 'utf8'))])));
+}
+
+// Pair only a planned rc.1 observation with its own control. The plan and
+// fingerprints remain per case, including when only one platform is stale.
+export function canaryMatrix(cases) {
+  const paired = new Set();
+  const entries = cases.map(c => {
+    if (c.control || c.version !== '0.3.0-rc.1' || !c.artifact) return c;
+    const baselineCase = cases.find(b => b.control && b.version === BASELINE.version
+      && b.target === c.target && b.entrypoint === c.entrypoint && samePlugin(b.plugin, c.plugin)
+      && !paired.has(b));
+    if (!baselineCase) return c;
+    paired.add(baselineCase);
+    return { ...c, baselineCase };
+  });
+  return entries.filter(c => !paired.has(c));
 }
 
 export function shouldProbe(last, fp, now = Date.now(), force = false) {
@@ -163,7 +177,8 @@ export function normalizeResult(c, raw) {
     const proof = raw.failureProof;
     const apiAssertions = failureAssertions(raw.contract);
     const valid = proof && proof.stage === raw.stage && (proof.stage === 'contract' && proof.suite === 'contract'
-      || proof.stage === 'native' && suiteNames.includes(proof.suite))
+      || proof.stage === 'native' && (suiteNames.includes(proof.suite)
+        || c.version === '0.3.0-rc.1' && MIGRATION_SCENARIOS.includes(proof.suite)))
       && proof.sourceHead === sourceHead && DIGEST.test(proof.receiptSha256 ?? '')
       && DIGEST.test(proof.harnessSha256 ?? '')
       && Array.isArray(proof.assertions) && proof.assertions.length > 0 && proof.assertions.every(isFailureAssertion)
@@ -172,12 +187,24 @@ export function normalizeResult(c, raw) {
         && classifyProbe({ code: 1 }, raw.contract, sourceHead) === 'incompatible'
         && apiAssertions?.length === proof.assertions.length
         && apiAssertions.every((assertion, i) => ['message', 'name', 'code'].every(key => assertion[key] === proof.assertions[i][key])))
-      && (proof.stage !== 'native' || contractValid && installValid && raw.admission === 'reviewed');
+      && (proof.stage === 'contract' || contractValid && installValid && raw.admission === 'reviewed');
     return valid ? raw : invalid('No source-bound structured incompatibility proof');
   }
   if (raw.status === 'needs-review' && raw.stage === 'admission') {
     return contractValid && raw.admission === 'unreviewed' && Array.isArray(raw.suites) && raw.suites.length === 0
       ? raw : invalid('No complete public API/admission proof');
+  }
+  const migrated = c.version === '0.3.0-rc.1' && raw.migrationCoverage?.status === 'verified';
+  if (migrated) {
+    if (raw.stage !== 'complete' || raw.nativeChecksPassed !== true || !isVerifiedMigration(raw.migrationCoverage, raw)) {
+      return invalid('Invalid rc.5 to rc.1 migration evidence');
+    }
+    // The two legacy aliases must describe the very same upgrade receipts.
+    for (const expected of legacyMigrationSuites(raw.migrationCoverage)) {
+      const suite = Array.isArray(raw.suites) && raw.suites.find(s => s?.name === expected.name);
+      if (!suite || Object.keys(expected).some(k => suite[k] !== expected[k])) return invalid('Mismatched legacy migration suite');
+    }
+    suiteNames.push(...LEGACY_MIGRATION_SUITES);
   }
   if (raw.status === 'verified' || raw.status === 'needs-review' && raw.candidateChecksPassed === true) {
     if (raw.admission !== 'reviewed' || !installValid
@@ -200,7 +227,7 @@ export function normalizeResult(c, raw) {
     }
   } else return invalid('No executed proof for this status/stage');
   const migration = migrationCoverageFor(c.version);
-  if (migration.status !== 'verified') {
+  if (!migrated && migration.status !== 'verified') {
     if (raw.migrationCoverage?.status !== 'not-verified'
       || !exactSet(raw.migrationCoverage.suites, migration.suites)
       || typeof raw.migrationCoverage.reason !== 'string' || !raw.migrationCoverage.reason) {
@@ -249,7 +276,8 @@ function sourceChecksFor(entry, target, control = false) {
     target, entrypoint: 'current', probe: 'desktop', fingerprint: fp,
     ...(control ? { artifact: REVIEWED_INSTALLERS[target] } : {}) };
   const normalized = normalizeResult(c, result);
-  return fingerprint(c) === fp && normalized.status === 'needs-review' && normalized.candidateChecksPassed === true;
+  return fingerprint(c) === fp && normalized.status === 'needs-review' && normalized.candidateChecksPassed === true
+    && (c.version !== '0.3.0-rc.1' || normalized.stage === 'complete' && normalized.migrationCoverage?.status === 'verified');
 }
 
 function stateFrom(issue) {
@@ -567,8 +595,9 @@ async function main() {
       pluginRef: process.env.COMPAT_PLUGIN_REF || undefined, force: process.env.COMPAT_FORCE === 'true' }); }
     catch (error) { plan = { status: 'infrastructure-error', repo, error: error.message, cases: [] }; process.exitCode = 1; }
     await writeFile(join(directory, 'plan.json'), JSON.stringify(plan, null, 2) + '\n');
+    const matrix = canaryMatrix(plan.cases);
     if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
-      `matrix=${JSON.stringify({ include: plan.cases })}\ncount=${plan.cases.length}\nnpm_matrix=${JSON.stringify({ include: plan.npmCases ?? [] })}\nnpm_count=${plan.npmCases?.length ?? 0}\n`);
+      `matrix=${JSON.stringify({ include: matrix })}\ncount=${matrix.length}\nnpm_matrix=${JSON.stringify({ include: plan.npmCases ?? [] })}\nnpm_count=${plan.npmCases?.length ?? 0}\n`);
     console.log(JSON.stringify({ status: plan.status, cases: plan.cases.map(c => ({ version: c.version, target: c.target })), error: plan.error }));
   } else if (command === 'publish') {
     const plan = JSON.parse(await readFile(join(directory, 'plan.json'), 'utf8'));
