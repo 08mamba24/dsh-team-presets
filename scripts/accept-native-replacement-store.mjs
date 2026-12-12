@@ -41,7 +41,10 @@ async function start() {
     scope.effect(() => () => { state.disposals++; });
   } };
   context.provide('profileContext', { name: 'replacement-isolated', dir: profileDir, patchPath,
-    home, cwd: isolated, installAnchor: join(runtime, 'package.json'), startedBundles: [], overlays: [], telemetryDisabledEnv: '1' });
+    home, cwd: isolated, installAnchor: join(runtime, 'package.json'), startedBundles: [],
+    // rc.5 consumes parsed overlays; rc.1 rereads overlay paths on each edit.
+    // This fixture has no command-line overlays under either public contract.
+    overlays: [], overlayPaths: [], telemetryDisabledEnv: '1' });
   await boot.mountRootInclude(context, basePath, boot.readProfilePatches('dsh', context.profileContext));
   await context.loader.await();
   await context.plugin(ConfigEditor); await context.plugin(SettingsForms);
