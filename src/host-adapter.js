@@ -78,6 +78,7 @@ export function createHostAdapter({ version, Context, scopeApi, ToolStep, Native
   const registry = registryVersion(version);
   const views = new WeakMap(), childViews = new WeakMap(), frames = new WeakMap();
   const maskViews = new WeakMap(), maskOwners = new WeakMap(), guardedDefinitions = new WeakMap(), guardedNames = new WeakMap();
+  const configurationViews = new WeakMap(), configurationViewers = new WeakSet(), configurable = new WeakSet();
   const requireRegistry = () => {
     if (typeof scopeApi?.createScope !== 'function' || typeof scopeApi.bindScopeParent !== 'function'
       || typeof NativeToolRegistry !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
@@ -125,6 +126,18 @@ export function createHostAdapter({ version, Context, scopeApi, ToolStep, Native
       });
       if (typeof ctx.tools?.definitions !== 'function') fail('TEAM_TOOL_CATALOG_UNAVAILABLE');
       return ctx.tools.definitions(scope, toolSet);
+    },
+    /** Only owned delegates opt in. This private descendant is never an Agent
+     * or execution root; inherited masks and same-name shadows still apply. */
+    configurableDefinitions(ctx, owner) {
+      if (!registry || owner === undefined) return [];
+      const catalog = available(ctx, owner);
+      let key = configurationViews.get(owner);
+      if (!key) {
+        key = {}; scopeApi.bindScopeParent(key, owner);
+        configurationViews.set(owner, key); configurationViewers.add(key);
+      }
+      return catalog.getAll(key).filter(definition => configurable.has(definition));
     },
     get(ctx, name, scope) {
       if (registry) {
@@ -214,14 +227,16 @@ export function createHostAdapter({ version, Context, scopeApi, ToolStep, Native
       } });
       return executeToolBatch({ ...input, toolStep: state.toolStep }, pipeline);
     },
-    registerConditional(ctx, definition, when) {
+    registerConditional(ctx, definition, when, { configurable: declarable = false } = {}) {
       if (!registry) return ctx.tools.register(definition, { when });
       if (typeof AgentToolRegistry !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
       const source = new AgentToolRegistry();
       source.register(definition);
+      if (declarable) configurable.add(definition);
       const sync = scope => {
         if (scope !== undefined) source.set(scope,
-          when({ agent: maskOwners.get(scope) ?? scope }) ? [definition.name] : []);
+          (declarable && configurationViewers.has(scope)) || when({ agent: maskOwners.get(scope) ?? scope })
+            ? [definition.name] : []);
       };
       return ctx.tools.include({
         get(name, scope) { sync(scope); return source.get(name, scope); },

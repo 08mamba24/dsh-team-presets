@@ -24,20 +24,38 @@ test('managed root preparation finishes before commands can start member work an
       readTemplate: () => template,
       async prepareRoot(agent) {
         assert.equal(ctx.agents.get(agent.id), agent);
-        assert.equal(ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team')
-          .value.replacementRecords[agent.id].baseBinding !== undefined, true);
-        prepared.push(agent.id);
+        const bound = ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team')
+          .value.replacementRecords[agent.id]?.baseBinding !== undefined;
+        prepared.push({ id: agent.id, bound });
         if (rejectPreparation) throw Object.assign(new Error('ROOT_ADDRESS_INSTALL_FAILED'), { code: 'ROOT_ADDRESS_INSTALL_FAILED' });
       },
     });
   }, { sessionScopedPresets: true, commandName: 'dsh-team' });
   assert.equal(decode(await host.invoke('plan')).kind, 'success');
-  assert.deepEqual(prepared, [host.root.id]);
+  assert.deepEqual(prepared, [{ id: host.root.id, bound: false }, { id: host.root.id, bound: true }]);
   rejectPreparation = true;
   assert.equal(decode(await host.invoke('launch')).value.code, 'ROOT_ADDRESS_INSTALL_FAILED');
-  assert.deepEqual(prepared, [host.root.id, host.root.id]);
+  assert.deepEqual(prepared, [{ id: host.root.id, bound: false },
+    { id: host.root.id, bound: true }, { id: host.root.id, bound: true }]);
   assert.equal(host.counts().providerCalls, 0);
   assert.equal(host.catalog.size, 0);
+});
+
+test('configuration preparation has no durable Team binding, Presets or member work', async t => {
+  let launcher, preparations = 0;
+  const host = await launcherHost(t, async (ctx, config, native, control) => {
+    const template = JSON.parse(await readFile(join(config.workspace, '.dsh-team-template.json'), 'utf8'));
+    launcher = await applyCurrentLauncher(ctx, { mode: 'current-session', template }, native, control,
+      { prepareRoot: async () => { preparations++; } });
+  }, { sessionScopedPresets: true, commandName: 'dsh-team' });
+  await launcher.prepareConfiguration(host.root, new AbortController().signal);
+  assert.equal(preparations, 1);
+  assert.equal(launcher.hasBinding(host.root.id), false);
+  assert.equal(host.ctx.settings.describe().find(row => row.ns === 'dsh-native-current-team')
+    .value.replacementRecords[host.root.id], undefined);
+  assert.equal(host.presets.size, 0); assert.equal(host.catalog.size, 0);
+  assert.equal(host.ctx.agentTeams.isEnabled(host.root), false);
+  assert.equal(host.counts().providerCalls, 0);
 });
 
 test('live template defaults affect unbound roots while existing plans and Presets retain their snapshot', async t => {

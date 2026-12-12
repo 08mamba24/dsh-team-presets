@@ -91,7 +91,7 @@ assert.equal(process.env.DSH_HOME, join(lab, 'harness'));
 const packageName = JSON.parse(await readFile(join(plugin, 'package.json'), 'utf8')).name;
 const timeoutMs = 10000, signal = AbortSignal.timeout(180000);
 const routeOf = name => ({ provider: 'isolated-provider', model: name + '-model', reasoningEffort: 'max' });
-const checks = [], errors = [], expectedErrors = [], providerCalls = [], bodies = [], visible = [], starts = [];
+const checks = [], errors = [], expectedErrors = [], providerCalls = [], bodies = [], visible = [], starts = [], configurationCatalogs = [];
 const steps = new Map(), behavior = new Map(), approvalRequests = [];
 let approvalOutcome = 'allowed-once', forceConfigApproval = false;
 let ROOT = 'session-' + randomUUID(), ctx, rootHandle, profileDir, patchPath, records, workTaskId;
@@ -275,10 +275,24 @@ async function configure(args) {
   return JSON.parse(result.content[0].text);
 }
 async function configureFourMembers(template) {
+  const beforeRecords = structuredClone(records());
+  const beforeTeamEvents = rootHandle.agent.session.snapshotEvents().filter(event => event.type.startsWith('team/'));
   const catalog = await configure({ action: 'roles' });
   assert.deepEqual(catalog.templates.map(row => row.id).sort(), ['architect', 'designer', 'implementer', 'researcher', 'reviewer', 'tester']);
   const before = await configure({ action: 'inspect' });
   assert.equal(before.ok, true, JSON.stringify(before));
+  assert.equal(ctx.agentTeams.isEnabled(rootHandle.agent), false, 'fresh-root configuration must leave native Team mode disabled');
+  const initialTools = await configure({ action: 'tools' });
+  assert.equal(initialTools.ok, true, JSON.stringify(initialTools));
+  const configuredNames = initialTools.tools.map(tool => tool.name).sort();
+  const requestedNames = [...new Set(template.members.flatMap(member => member.native_tool_allowlist))].sort();
+  const declaredNames = native.declarations(rootHandle.agent.ctx.tools, rootHandle.agent).map(tool => tool.name).sort();
+  const missingNames = requestedNames.filter(name => !configuredNames.includes(name));
+  configurationCatalogs.push({ rootId: ROOT, profileCase, teamEnabled: false,
+    configurableTools: configuredNames, requestedTools: requestedNames, missingTools: missingNames, modelTools: declaredNames });
+  assert.deepEqual(missingNames, [], 'fresh-root role configuration must describe future Team capabilities while Team mode is disabled');
+  if (native.ToolStep) assert.equal(declaredNames.some(name => name.startsWith('team_task_')), false,
+    'describing configurable Team capabilities must not activate model-visible task tools');
   const listedTester = catalog.templates.find(row => row.id === 'tester');
   const custom = { id: 'custom-tester', description: listedTester.description,
     persona_prompt: listedTester.persona_prompt, prompt: listedTester.prompt, native_tool_allowlist: ['team_task_get'] };
@@ -299,7 +313,12 @@ async function configureFourMembers(template) {
   const calls = providerCalls.length;
   const preview = await configure({ action: 'preview', ...args });
   assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.equal(ctx.agentTeams.isEnabled(rootHandle.agent), false, 'preview must not enable native Team mode');
   assert.equal(preview.persisted, false); assert.equal(preview.template.members.length, 4);
+  assert.equal(providerCalls.length, 0, 'configuration and preview must not call a model');
+  assert.deepEqual(records(), beforeRecords, 'configuration must not create a durable team binding');
+  assert.deepEqual(rootHandle.agent.session.snapshotEvents().filter(event => event.type.startsWith('team/')), beforeTeamEvents,
+    'configuration must not persist Team-mode or task events');
   assert.deepEqual(preview.template.seed_tasks, seedTasks);
   assert.equal(preview.template.members.find(member => member.name === 'frontend').persona_prompt,
     catalog.templates.find(row => row.id === 'implementer').persona_prompt);
@@ -528,7 +547,7 @@ finally {
     migrationCoverage: native.ToolStep
       ? { status: 'not-verified', reason: 'No cross-version persisted seed was executed; the unchanged published rc.7 package does not admit this Host.' }
       : { status: legacyPlugin && errors.length === 0 ? 'passed' : 'not-verified' },
-    legacyPlugin: legacyPlugin ?? null, approvalRequests, providerCalls, observedToolSets: visible, observableBodies: bodies, nativeStarts: starts, accountEnvironmentInherited: false };
+    legacyPlugin: legacyPlugin ?? null, approvalRequests, configurationCatalogs, providerCalls, observedToolSets: visible, observableBodies: bodies, nativeStarts: starts, accountEnvironmentInherited: false };
   await writeFile(receipt, JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
   process.exit(result.passed ? 0 : 1);
 }

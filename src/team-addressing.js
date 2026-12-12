@@ -371,7 +371,7 @@ export function registerReusableLogicalTeamTaskDelegate(ctx, definition) {
   const when = isReusableLogicalTeamTaskDelegate(definition)
     ? reusableLogicalTeamTaskDelegates.get(definition) : undefined;
   if (typeof when !== 'function') fail('TEAM_ADDRESS_NATIVE_CONTROL_UNAVAILABLE');
-  return hostAdapter(ctx).registerConditional(ctx, definition, when);
+  return hostAdapter(ctx).registerConditional(ctx, definition, when, { configurable: true });
 }
 
 function nativeTeamEnabled(nativeAgentTeams, agent) {
@@ -564,7 +564,7 @@ export async function mountLogicalNativeControl(ctx,
         const delegated = delegatedTaskDefinition(definition, active);
         const when = ({ agent }) => active(agent);
         reusableLogicalTeamTaskDelegates.set(delegated, when);
-        releases.push(adapter.registerConditional(delegateScope.ctx, delegated, when));
+        releases.push(adapter.registerConditional(delegateScope.ctx, delegated, when, { configurable: true }));
       }
     }
     for (const name of names) {
@@ -656,7 +656,7 @@ function startAgentRootInstall(ctx, agent, presetKey, host) {
             const definition = delegatedTaskDefinition(definitions.get(name), active);
             const when = ({ agent: caller }) => active(caller);
             reusableLogicalTeamTaskDelegates.set(definition, when);
-            adapter.registerConditional(layer.ctx, definition, when);
+            adapter.registerConditional(layer.ctx, definition, when, { configurable: true });
             protectedDefinitions.set(name, definition);
           }
           for (const name of CONTROL_NAMES) {
@@ -695,7 +695,12 @@ function bridgeControlForPreset(ctx, agent, presetKey) {
   const get = (name, scope) => adapter.get(ctx, name, scope);
   const occupiedControl = CONTROL_NAMES.filter(name => get(name, presetKey) !== get(name));
   const occupiedOther = ['interrupt_agent', ...TASK_NAMES]
-    .filter(name => get(name, presetKey) !== get(name));
+    .filter(name => {
+      const scoped = get(name, presetKey);
+      // AgentToolRegistry's unscoped view declares disabled Team tools. An
+      // absent scoped entry is not a competing Preset registration.
+      return (!adapter.registry || scoped !== undefined) && scoped !== get(name);
+    });
   if (occupiedControl.length === 0 && occupiedOther.length === 0) return undefined;
   if (occupiedOther.length !== 0 || occupiedControl.length !== CONTROL_NAMES.length) {
     fail('TEAM_ADDRESS_LAYER_OCCUPIED');

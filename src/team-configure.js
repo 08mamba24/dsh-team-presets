@@ -212,6 +212,12 @@ export async function applyTeamConfigurator(ctx, launcher, nativeConfiguration, 
         exec.signal.throwIfAborted();
         launcher.assertRoot(exec.agent);
         if (!record(args) || !['inspect', 'models', 'tools', 'roles', 'preview', 'apply'].includes(args.action)) fail('INVALID_CONFIGURATION_ACTION');
+        if (args.action !== 'models') {
+          await launcher.prepareConfiguration?.(exec.agent, exec.signal);
+          exec.signal.throwIfAborted();
+          if (closing) fail('UNLOADING');
+          launcher.assertRoot(exec.agent);
+        }
         if (args.action === 'tools') return JSON.stringify({ ok: true, tools: roleToolCatalog(ctx, exec.agent),
           scope: 'registered shared tools visible to this root and native Team Preset capabilities; native step activation, sandbox and approval still apply', inferenceCalls: 0 });
         if (args.action === 'models') {

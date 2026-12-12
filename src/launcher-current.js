@@ -92,6 +92,18 @@ export async function applyCurrentLauncher(ctx, raw, nativeSubagent, controlEntr
   const prepareRoot = liveConfig?.prepareRoot ?? (agent => installRootAddressing(ctx, agent));
   let closing = false, busy = false, outstanding = false;
 
+  async function prepareConfiguration(agent, signal) {
+    assertRoot(ctx, agent);
+    signal?.throwIfAborted();
+    if (closing) fail('UNLOADING');
+    // Install only the scoped logical tools. Team enablement, durable binding
+    // and member/task creation remain owned by the explicit launch path.
+    await prepareRoot(agent);
+    signal?.throwIfAborted();
+    if (closing) fail('UNLOADING');
+    assertRoot(ctx, agent);
+  }
+
   async function readyRoot(agent) {
     const instance = instances.get(agent.id);
     assertRoot(ctx, agent, instance.config);
@@ -155,6 +167,7 @@ export async function applyCurrentLauncher(ctx, raw, nativeSubagent, controlEntr
       return readyRoot(agent);
     }
     if (record.operations.length) fail('REPLACEMENT_BASE_BINDING_UNAVAILABLE');
+    await prepareConfiguration(agent, signal);
     const suffix = digest(agent.id).slice(0, 24), scoped = originalTemplate === undefined
       ? defaultTemplate(agent) : structuredClone(originalTemplate);
     validateLauncherTemplate(scoped);
@@ -238,7 +251,7 @@ export async function applyCurrentLauncher(ctx, raw, nativeSubagent, controlEntr
   ctx.effect(function* () {
     yield () => { closing = true; return unregister(); };
   });
-  return { defaultTemplate, hasBinding: id => instances.has(id), assertRoot: agent => assertRoot(ctx, agent),
+  return { defaultTemplate, prepareConfiguration, hasBinding: id => instances.has(id), assertRoot: agent => assertRoot(ctx, agent),
     async replacement({ agent, signal, action, request, expectedOldChildId, operationId, originalTemplate }) {
       assertRoot(ctx, agent); signal.throwIfAborted();
       if (closing) fail('UNLOADING');

@@ -44,8 +44,13 @@ function group(name) {
 function roleToolDefinitions(ctx, agent) {
   const adapter = hostAdapter(ctx);
   const visible = new Map(adapter.definitions(ctx, agent).map(tool => [tool.name, tool]));
+  // Configuration may precede Team enablement. Only our exact task delegates
+  // carry a declarative view; arbitrary inactive Host tools stay unavailable.
+  for (const tool of adapter.configurableDefinitions(ctx, agent)) {
+    if (!visible.has(tool.name) && isReusableLogicalTeamTaskDelegate(tool)) visible.set(tool.name, tool);
+  }
   // Control Presets contribute these two names after composition. Task tools
-  // and work tools must actually exist in the root-visible registry.
+  // and work tools must exist in the root's scoped registration catalog.
   const result = new Map(PRESET_TOOLS.map(name => [name, PRESET_TOOL]));
   const shared = new Map(adapter.definitions(ctx).map(tool => [tool.name, tool]));
   for (const name of PRESET_TOOLS) {

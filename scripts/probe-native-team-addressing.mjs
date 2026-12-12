@@ -18,14 +18,16 @@ const native = await nativeRuntime(load);
 const hostBinding = await pluginHostAdapter(runtime, plugin);
 const adapter = hostBinding?.adapter;
 const [{ Context }, toolsModule, scopeApi, { AgentRegistry },
-  { SessionProjectionRegistry }, controlModule, taskModule] = await Promise.all([
+  { SessionProjectionRegistry }, controlModule, taskModule, { SubagentError }] = await Promise.all([
   load('cordis'), load('dsh-tools'), load('dsh-scope'), load('dsh-agent'),
-  load('dsh-session-projection'), load('dsh-tool-subagent-control'), load('dsh-tool-agent-team'),
+  load('dsh-session-projection'), load('dsh-tool-subagent-control'), load('dsh-tool-agent-team'), load('dsh-subagent'),
 ]);
 const fromPlugin = path => import(pathToFileURL(join(plugin, path)).href);
 const [{ installRootAddressing, isReusableLogicalTeamTaskDelegate, mountLogicalNativeControl,
-  registerReusableLogicalTeamTaskDelegate }, replacement, { REPLACEMENT_OWNER }] = await Promise.all([
+  registerReusableLogicalTeamTaskDelegate }, replacement, { REPLACEMENT_OWNER },
+  { roleToolCatalog, assertRoleToolsAvailable }] = await Promise.all([
   fromPlugin('src/team-addressing.js'), fromPlugin('src/member-replacement.js'), fromPlugin('src/replacement-store.js'),
+  fromPlugin('src/role-tools.js'),
 ]);
 const { ToolsService } = toolsModule;
 const ROOT = 'session-address-native-root';
@@ -155,11 +157,14 @@ async function runGeneration(initialRecord, label,
   let teamEnabled = true;
   const nativeSubagents = markTraceableService(ctx, 'subagents', {
     capacityOf: () => ({ running: 0, limit: 8 }),
-    rootOf(agent) { if (agents.get(agent?.id) !== agent) throw new Error('UNAUTHORIZED'); return root; },
+    rootOf(agent) {
+      if (agents.get(agent?.id) !== agent) throw new SubagentError('caller is not a live Agent', 'UNAUTHORIZED');
+      return root;
+    },
     namesOf(agent) {
       if (agent === root) return { self: 'lead' };
       const row = catalog.find(entry => entry.id === agent.id);
-      if (!row) throw new Error('UNAUTHORIZED');
+      if (!row) throw new SubagentError('caller is not a live Agent', 'UNAUTHORIZED');
       return { self: row.path, parent: 'lead' };
     },
     async resolveName(agent, name, nextSignal) {
@@ -321,7 +326,7 @@ async function runSharedPresetLifecycle() {
     capacityOf: () => ({ running: 0, limit: 8 }),
     rootOf(agent) {
       const root = rootByAgentId.get(agent?.id);
-      if (root === undefined) throw Object.assign(new Error('UNAUTHORIZED'), { code: 'UNAUTHORIZED' });
+      if (root === undefined) throw new SubagentError('caller is not a live Agent', 'UNAUTHORIZED');
       return root;
     },
     namesOf(agent) {
@@ -567,6 +572,28 @@ try {
   assert.deepEqual(maskViolations, [], 'root and Preset masks must stop both native logical controls and tasks, including after capture');
   const beforeMask = fixture.deliveries.length, beforeTaskMask = fixture.taskCalls.length;
   fixture.setTeamEnabled(false);
+  const configurable = () => roleToolCatalog(fixture.ctx, fixture.root).map(tool => tool.name);
+  assert.ok(configurable().includes('team_task_get') && configurable().includes('team_task_update'),
+    'disabled Team tasks remain describable for role configuration');
+  assertRoleToolsAvailable(fixture.ctx, fixture.root, [['team_task_get', 'team_task_update']]);
+  const dormant = await native.capture(fixture.ctx.tools, fixture.root, modelSelection, signal);
+  try {
+    assert.equal(dormant.names.some(name => TASK_TOOLS.includes(name)), false,
+      'configuration-only task definitions must not enter a model step');
+  } finally { dormant.dispose(); }
+  for (const context of [fixture.root.ctx, fixture.presetContext]) {
+    const denyConfiguration = context.tools.restrict({ deny: ['team_task_get'] });
+    try {
+      assert.equal(configurable().includes('team_task_get'), false,
+        'root and Preset masks also apply to dormant configuration definitions');
+      assert.ok(configurable().includes('team_task_update'), 'the restriction must not erase unrelated capabilities');
+      assert.throws(() => assertRoleToolsAvailable(fixture.ctx, fixture.root, [['team_task_get']]),
+        { code: 'TEAM_TOOL_UNAVAILABLE' }, 'configuration validation cannot admit a masked dormant task');
+      assert.equal((await fixture.call(fixture.root, 'team_task_get', { task_id: fixture.task().id })).isError, true);
+      assert.equal(fixture.taskCalls.length, beforeTaskMask);
+    } finally { denyConfiguration(); }
+    assertRoleToolsAvailable(fixture.ctx, fixture.root, [['team_task_get']]);
+  }
   assert.equal((await fixture.call(fixture.root, 'team_task_list', {})).isError, true);
   assert.equal((await fixture.call(fixture.agents.get(secondId), 'team_task_list', {})).isError, true);
   assert.equal(fixture.taskCalls.length, beforeTaskMask); fixture.setTeamEnabled(true);
@@ -620,7 +647,7 @@ try {
   assert.equal(approvalRestored.isError, false, JSON.stringify(approvalRestored));
   assert.equal(approvalShadowCalls, 0); assert.equal(fixture.deliveries.at(-1).targetId, secondId);
   ask();
-  check('native conditions, Agent-scope masks, definition replacement and post-approval revocation stop unverified bodies');
+  check('native conditions, dormant configuration masks, definition replacement and post-approval revocation stop unverified bodies');
 } finally {
   await disposeFixture(fixture);
 }
