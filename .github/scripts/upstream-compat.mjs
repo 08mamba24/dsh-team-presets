@@ -257,13 +257,16 @@ function samePlugin(a, b) {
 // A migration receipt is produced on the same runner as the exact lane's
 // control. Compare the independent identities again when reading cached state.
 function matchesSeedControl(result, control) {
-  const seed = result?.status === 'incompatible' ? result.failureProof?.migration?.seed : result?.migrationCoverage?.seed;
+  const failure = result?.status === 'incompatible';
+  const seed = failure ? result.failureProof?.migration?.seed : result?.migrationCoverage?.seed;
   if (!seed) return true; // Missing required seed evidence is rejected by normalizeResult.
   return control?.version === BASELINE.version && control.commit === BASELINE.commit
     && control.entrypoint === result.entrypoint && control.target === result.target && control.probe === 'desktop'
     && control.validation === result.validation && samePlugin(control.plugin, result.plugin)
     && control.pluginSha256 === result.pluginSha256 && control.isolatedDataRemoved === true
-    && ['installerSha256', 'archiveSha256', 'executableSha256'].every(key => seed[key] === control[key]);
+    && ['installerSha256', 'archiveSha256', 'executableSha256'].every(key => seed[key] === control[key])
+    && (failure ? isMigrationFailure(result.failureProof, result, control)
+      : isVerifiedMigration(result.migrationCoverage, result, control));
 }
 
 function verifiedFor(result, expected, target, control = false) {
@@ -587,7 +590,7 @@ export function applyPlanResults(plan, raw, runUrl) {
     let result = normalized.get(c.fingerprint);
     if (!c.control && c.probe === 'desktop' && c.version === '0.3.0-rc.1') {
       const control = plan.states[c.version].entrypoints[c.entrypoint].expected.controls[c.target];
-      if (!matchesSeedControl(result, normalized.get(control))) result = invalidResult(c, 'Migration seed differs from rc.5 control');
+      if (!matchesSeedControl(result, normalized.get(control))) result = invalidResult(c, 'Migration evidence conflicts with rc.5 control');
     }
     Object.assign(result, { commit: c.commit, source: c.source, plugin: c.plugin, artifact: c.artifact,
       validation: c.validation, entrypoint: c.entrypoint, probe: c.probe, runUrl });

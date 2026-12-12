@@ -30,7 +30,7 @@ export async function hashFile(path, algorithm = 'sha256', encoding = 'hex') {
 
 // Both a successful migration and a product assertion need a validated old
 // profile and the corresponding native harness running on the new host.
-function migrationEvidence(c, result) {
+function migrationEvidence(c, result, control) {
   const hashes = archives(result?.target);
   if (!hashes || result.version !== CURRENT || result.isolatedDataRemoved !== true
     || !digest(result.pluginSha256) || c?.sourceHead !== 'tgz-sha256:' + result.pluginSha256
@@ -47,9 +47,26 @@ function migrationEvidence(c, result) {
       && digest(probe.receiptSha256) && digest(probe.harnessSha256)) return probe.harnessSha256;
   });
   if (!harnesses.every(digest) || harnesses[0] === harnesses[1]) return;
-  const seen = new Set(core.map(s => s?.receiptSha256));
-  if (Array.isArray(result.classificationChecks)) {
-    for (const check of result.classificationChecks) seen.add(check?.receiptSha256);
+  // The rc.1 legacy aliases intentionally mirror upgrade receipts. On rc.5
+  // both legacy probes are independent runs of the replacement harness.
+  if (!Array.isArray(control?.suites ?? [])) return;
+  const baseline = [...(control?.suites ?? [])];
+  // A failed native control records its final suite only in failureProof.
+  const failure = control?.failureProof;
+  if (failure?.stage === 'native') baseline.push({ ...failure, name: failure.suite });
+  for (const suite of baseline) {
+    const name = suite?.name;
+    if ((name === 'replacement' || LEGACY_MIGRATION_SUITES.includes(name)) && suite.harnessSha256 !== harnesses[0]
+      || name === 'multi-role' && suite.harnessSha256 !== harnesses[1]) return;
+  }
+  // Identical addressing or classification results can recur across Hosts.
+  // Require distinct core receipts per row, then reserve both rows for phases.
+  const seen = new Set();
+  for (const [suites, checks] of [[core, result.classificationChecks], [baseline, control?.classificationChecks]]) {
+    const receipts = new Set(suites.map(s => s?.receiptSha256));
+    if (receipts.size !== suites.length || !Array.isArray(checks ?? [])) return;
+    for (const receipt of receipts) seen.add(receipt);
+    for (const check of checks ?? []) seen.add(check?.receiptSha256);
   }
   return (name, scenario) => {
     const harness = harnesses[name === 'rc7-multi-role' ? 1 : 0];
@@ -63,8 +80,8 @@ function migrationEvidence(c, result) {
   };
 }
 
-export function isVerifiedMigration(c, result) {
-  const verify = migrationEvidence(c, result);
+export function isVerifiedMigration(c, result, control) {
+  const verify = migrationEvidence(c, result, control);
   if (!verify || c.status !== 'verified' || !Array.isArray(c.suites) || !Array.isArray(c.scenarios)
     || c.suites.length !== MIGRATION_SCENARIOS.length || c.scenarios.length !== MIGRATION_SCENARIOS.length) return false;
   return MIGRATION_SCENARIOS.every((name, i) => {
@@ -74,8 +91,8 @@ export function isVerifiedMigration(c, result) {
   });
 }
 
-export function isMigrationFailure(proof, result) {
-  const c = proof?.migration, verify = migrationEvidence(c, result);
+export function isMigrationFailure(proof, result, control) {
+  const c = proof?.migration, verify = migrationEvidence(c, result, control);
   if (!verify || proof.stage !== 'native' || !MIGRATION_SCENARIOS.includes(proof.suite)
     || c.phase !== 'upgrade' || c.scenario !== proof.suite || c.sourceHead !== proof.sourceHead
     || c.harnessSha256 !== proof.harnessSha256 || c.upgradeReceiptSha256 !== proof.receiptSha256) return false;
