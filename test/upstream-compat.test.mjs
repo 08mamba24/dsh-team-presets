@@ -764,26 +764,39 @@ test('migration CI checks both harnesses, reuses local control bytes and uploads
   assert.doesNotMatch(canary, /path: compat-result\/\s|GH_TOKEN|issues: write/);
 });
 
-test('only source-bound migration assertions against the exact rc.1 Host are product failures', () => {
+test('only source-bound migration assertions against the exact rc.1 Host are product failures', async () => {
   const c = { ...observation, version: '0.3.0-rc.1', tag: 'dsh-v0.3.0-rc.1', commit: monitor.REVIEWED_SOURCE_COMMITS['0.3.0-rc.1'],
     artifact: parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1'), 'mac-arm64') };
   c.fingerprint = fingerprint(c);
-  const r = verified(c);
-  const failureProof = { stage: 'native', suite: 'rc6-unchanged', sourceHead: r.contract.sourceHead,
-    receiptSha256: hash, harnessSha256: hash,
-    assertions: [{ code: 'ERR_ASSERTION', message: 'Seed identity did not survive the upgrade' }] };
-  const failed = { ...r, status: 'incompatible', stage: 'native', failureProof };
+  const failed = await migrationFailure(c);
+  const { failureProof } = failed;
   assert.equal(normalizeResult(c, failed).status, 'incompatible');
-  for (const changes of [{ sourceHead: 'different' }, { suite: 'unknown' }, { receiptSha256: undefined },
+  const evidence = failureProof.migration;
+  for (const changes of [{ migration: undefined }, { migration: { ...evidence, seed: undefined } },
+    { migration: { ...evidence, phase: 'seed' } }, { migration: { ...evidence, seedReceiptSha256: undefined } },
+    { migration: { ...evidence, upgrade: evidence.seed } },
+    { sourceHead: 'different' }, { suite: 'unknown' }, { receiptSha256: undefined },
     { assertions: [{ code: 'EIO', message: 'Seed unavailable' }] }]) {
     assert.equal(normalizeResult(c, { ...failed, failureProof: { ...failureProof, ...changes } }).status, 'infrastructure-error');
   }
-  for (const changes of [{ install: undefined }, { isolatedDataRemoved: false }, { admission: 'unreviewed' }]) {
+  for (const changes of [{ install: undefined }, { archiveSha256: hash }, { executableSha256: hash },
+    { isolatedDataRemoved: false }, { admission: 'unreviewed' }]) {
     assert.equal(normalizeResult(c, { ...failed, ...changes }).status, 'infrastructure-error');
   }
   assert.equal(normalizeResult(observation, { ...verified(observation), status: 'incompatible',
     stage: 'native', failureProof }).status, 'infrastructure-error');
 });
+
+async function migrationFailure(c) {
+  const { migrationCoverage, ...r } = await migrated(c);
+  const { seed, upgrade, sourceHead } = migrationCoverage;
+  const { name, checks, ...scenario } = migrationCoverage.scenarios[1];
+  const failureProof = { stage: 'native', suite: name, sourceHead,
+    receiptSha256: scenario.upgradeReceiptSha256, harnessSha256: scenario.harnessSha256,
+    migration: { phase: 'upgrade', scenario: name, sourceHead, seed, upgrade, ...scenario },
+    assertions: [{ code: 'ERR_ASSERTION', message: 'Seed identity did not survive the upgrade' }] };
+  return { ...r, status: 'incompatible', stage: 'native', suites: r.suites.slice(0, 6), failureProof };
+}
 
 async function migrated(c) {
   const { REVIEWED_HOSTS } = await import('../src/host-support.js');
@@ -792,7 +805,12 @@ async function migrated(c) {
   const host = REVIEWED_HOSTS[c.target === 'win-x64' ? 'win32' : 'darwin'];
   const h = i => i.toString(16).padStart(64, '0');
   const r = { ...verified(c), stage: 'complete', nativeChecksPassed: true,
-    archiveSha256: host[c.version], executableSha256: h(20) };
+    archiveSha256: host[c.version], executableSha256: h(c.control ? 21 : 20) };
+  if (c.control) return r;
+  for (const [i, suite] of r.suites.entries()) {
+    suite.receiptSha256 = h(i + 30);
+    if (suite.name === 'multi-role' || suite.name === 'replacement') suite.harnessSha256 = h(i + 40);
+  }
   const suites = ['rc6-changed', 'rc6-unchanged', 'rc7-multi-role'];
   r.migrationCoverage = { status: 'verified', suites, sourceHead: r.contract.sourceHead,
     seed: { version: BASELINE.version, archiveSha256: host[BASELINE.version],
@@ -801,7 +819,7 @@ async function migrated(c) {
       installerSha256: r.installerSha256, executableSha256: r.executableSha256 },
     scenarios: suites.map((name, i) => ({ name, legacySha256: LEGACY_SHA256[name],
       settingsCount: 1, sessionCount: 3, dataSha256: h(i + 1), recordSha256: h(i + 4),
-      seedReceiptSha256: h(i + 7), upgradeReceiptSha256: h(i + 10), harnessSha256: h(i + 13), checks: i === 2 ? 6 : 14 })) };
+      seedReceiptSha256: h(i + 7), upgradeReceiptSha256: h(i + 10), harnessSha256: r.suites.find(s => s.name === (i === 2 ? 'multi-role' : 'replacement')).harnessSha256, checks: i === 2 ? 6 : 14 })) };
   r.suites.push(...legacyMigrationSuites(r.migrationCoverage));
   return r;
 }
@@ -834,7 +852,7 @@ test('verified migration binds both Hosts and all three distinct histories to th
 
 test('only verified migrations on published and current can close rc.1, even when candidate passes', async () => {
   const plan = await migrationPlan();
-  const receipts = await Promise.all(plan.cases.map(c => c.control ? verified(c) : migrated(c)));
+  const receipts = await Promise.all(plan.cases.map(migrated));
   applyPlanResults(plan, [...receipts, ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
   const state = plan.states['0.3.0-rc.1'];
   const issueState = async () => {
@@ -851,6 +869,29 @@ test('only verified migrations on published and current can close rc.1, even whe
     }
   }
   assert.equal(await issueState(), 'closed');
+  for (const lane of ['published', 'current']) {
+    const observation = state.entrypoints[lane].observations['win-x64'];
+    for (const tamper of [
+      r => { r.migrationCoverage.seed.executableSha256 = hash; },
+      r => { r.migrationCoverage.scenarios[2].upgradeReceiptSha256 = r.suites.find(s => s.name === 'multi-role').receiptSha256; },
+      r => { r.migrationCoverage.scenarios[2].seedReceiptSha256 = r.suites.find(s => s.name === 'replacement').receiptSha256; },
+      r => { r.migrationCoverage.scenarios[2].harnessSha256 = r.migrationCoverage.scenarios[0].harnessSha256; },
+    ]) {
+      const changed = structuredClone(observation);
+      tamper(changed);
+      state.entrypoints[lane].observations['win-x64'] = changed;
+      assert.equal(await issueState(), 'open', lane + ': ' + tamper.toString());
+      state.entrypoints[lane].observations['win-x64'] = observation;
+    }
+  }
+  const controls = state.entrypoints.current.controls;
+  const original = controls['win-x64'];
+  // The same source commit can yield different packed bytes.
+  const otherDigest = 'd'.repeat(64);
+  controls['win-x64'] = JSON.parse(JSON.stringify(original), (key, value) =>
+    key === 'pluginSha256' ? otherDigest : key === 'sourceHead' ? 'tgz-sha256:' + otherDigest : value);
+  assert.equal(await issueState(), 'open');
+  controls['win-x64'] = original;
   const current = state.entrypoints.current.observations;
   const good = current['win-x64'];
   current['win-x64'] = { ...good, suites: good.suites.slice(0, 6), migrationCoverage: migrationCoverageFor(good.version) };
@@ -860,4 +901,19 @@ test('only verified migrations on published and current can close rc.1, even whe
   current['win-x64'] = good;
   state.observations['win-x64'].status = 'incompatible';
   assert.equal(await issueState(), 'open');
+});
+
+test('seed identities must match the actual same-lane baseline before summarizing success or failure', async () => {
+  for (const fail of [false, true]) {
+    const plan = await migrationPlan();
+    const raw = await Promise.all(plan.cases.map(c => fail && !c.control ? migrationFailure(c) : migrated(c)));
+    const control = raw.find(r => r.control && r.entrypoint === 'current' && r.target === 'mac-arm64');
+    control.executableSha256 = hash;
+    applyPlanResults(plan, [...raw, ...plan.npmCases.map(npmPassed)], 'https://github.com/owner/repo/actions/runs/1');
+    const entries = plan.states['0.3.0-rc.1'].entrypoints;
+    assert.equal(entries.current.observations['mac-arm64'].status, 'infrastructure-error');
+    assert.equal(entries.current.observations['win-x64'].status, fail ? 'incompatible' : 'needs-review');
+    assert.equal(entries.published.observations['mac-arm64'].status, fail ? 'incompatible' : 'verified');
+    assert.equal(entries.candidate.observations['mac-arm64'].status, fail ? 'incompatible' : 'needs-review');
+  }
 });

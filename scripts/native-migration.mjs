@@ -11,6 +11,25 @@ import { assertHostExecutable, hostVersionForArchive } from '../src/host-support
 const versions = { seed: '0.2.2-rc.5', upgrade: '0.3.0-rc.1' };
 const roles = 'rc7-multi-role';
 
+export async function verifyRetiredTurn({ ctx, root, childId, text, signal, timeoutMs, ownSessionEvents, pollReplacement }) {
+  // Before delivery the retired member can already be cold. Only a new
+  // rejection after this root's exact probe proves the permission check ran.
+  const before = (await ownSessionEvents(ctx, childId, signal)).at(-1)?.seq ?? -1;
+  await ctx.subagents.sendMessage(root, childId, [{ type: 'text', text }], { signal });
+  await pollReplacement(signal, timeoutMs, async () => {
+    if (ctx.agents.get(childId) !== undefined) return;
+    const events = await ownSessionEvents(ctx, childId, signal);
+    const delivery = events.find(event => event.seq > before && event.type === 'agent/inbox/spliced'
+      && event.data?.inserted?.some(item => item.source?.senderSessionId === root.session.id
+        && item.content?.some(block => block.type === 'text' && block.text === text)));
+    if (!delivery) return;
+    const end = events.find(event => event.seq > delivery.seq && event.type === 'turn/end');
+    if (!end) return;
+    assert.equal(end.data?.reason?.kind, 'blocked');
+    return true;
+  }, 'RETIRED_RESUME_NOT_SETTLED');
+}
+
 export function migrationAssertions(scenario, phase) {
   assert.ok(['rc6-changed', 'rc6-unchanged', roles].includes(scenario), 'unknown migration scenario');
   assert.ok(Object.hasOwn(versions, phase), 'unknown migration phase');

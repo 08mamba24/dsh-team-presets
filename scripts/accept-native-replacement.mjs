@@ -1,4 +1,4 @@
-import { beginMigration, changedLegacyDefaults, migrationStep, seedTeam, verifyRestoredTeam } from './native-migration.mjs';
+import { beginMigration, changedLegacyDefaults, migrationStep, seedTeam, verifyRestoredTeam, verifyRetiredTurn } from './native-migration.mjs';
 import { nativeRuntime, nativeAgentRows, setNativeRoutes } from './native-runtime.mjs';
 /** Official Web profile replacement with a local scripted provider and temporary data. */
 import assert from 'node:assert/strict';
@@ -368,7 +368,6 @@ async function runReplacement() {
   await ctx.agentTeams.updateTask(rootHandle.agent, { taskId, expectedRevision: task.revision,
     action: 'reassign', owner: OLD }, signal);
   const beforeTask = ctx.agentTeams.getTask(rootHandle.agent, taskId);
-  let oldCalls = providerCalls.filter(call => call.childId === OLD).length;
   assert.equal(ctx.agents.get(OLD), undefined, 'exercise a genuinely cold settled native member');
   check('a real native old member has a durable unfinished task and is naturally cold after settlement');
 
@@ -384,7 +383,17 @@ async function runReplacement() {
   assert.equal(ctx.agentTeams.getTask(rootHandle.agent, taskId).ownerId, OLD);
   assert.equal(originalWrites.length, 1, 'the old native turn really produced a non-task side effect before freeze');
   assert.equal((await invokeReplacement({ action: 'cancel', operationId: frozenRace.id })).cancelled, true);
-  oldCalls = providerCalls.filter(call => call.childId === OLD).length;
+  const oldCalls = providerCalls.filter(call => call.childId === OLD).length;
+  const oldWrites = originalWrites.length;
+  const assertRetired = () => {
+    assert.equal(providerCalls.filter(call => call.childId === OLD).length, oldCalls);
+    assert.equal(originalWrites.length, oldWrites);
+  };
+  const probeRetired = async text => {
+    await verifyRetiredTurn({ ctx, root: rootHandle.agent, childId: OLD, text, signal, timeoutMs,
+      ownSessionEvents, pollReplacement });
+    assertRetired();
+  };
   replacementRequest.progressFacts += ' Reconciled the observable old pre-freeze file write; the previous frozen plan was explicitly cancelled.';
   check('a completed cold old turn between observation and frozen CAS keeps the plan frozen and creates no candidate or owner transfer');
   const firstAttempt = await invokeReplacement(replacementRequest);
@@ -406,9 +415,7 @@ async function runReplacement() {
   migration?.mark('replacement');
   check('the native root tool completes Standby, real owner CAS, candidate continuation and a JSONL task-write proof', { result });
   check('business tool bodies run only after activation while task identity, dependency, progress and write scopes survive', { writes });
-  await ctx.subagents.sendMessage(rootHandle.agent, OLD, [{ type: 'text', text: 'This retired member must not execute.' }], { signal });
-  await pollReplacement(signal, timeoutMs, async () => ctx.agents.get(OLD) === undefined ? true : undefined, 'RETIRED_RESUME_NOT_SETTLED');
-  assert.equal(providerCalls.filter(call => call.childId === OLD).length, oldCalls);
+  await probeRetired('This retired member must not execute.');
   assert.equal(errors.length, 0, JSON.stringify(errors));
   migration?.mark('revocation');
   check('a real cold continuation of the retired member reaches no provider or business tool and produces no Agent exception');
@@ -471,10 +478,7 @@ async function runReplacement() {
   assert.deepEqual(createReplacementStore(ctx.settings, ROOT).read().value, savedRecord);
   const resumedInspect = await invokeReplacement({ action: 'inspect' });
   assert.equal(resumedInspect.roles.find(role => role.role === 'implementer').currentChildId, activeId);
-  const coldOldCalls = providerCalls.filter(call => call.childId === OLD).length;
-  await ctx.subagents.sendMessage(rootHandle.agent, OLD, [{ type: 'text', text: 'Retired after complete reload.' }], { signal });
-  await pollReplacement(signal, timeoutMs, async () => ctx.agents.get(OLD) === undefined ? true : undefined, 'RELOADED_OLD_NOT_SETTLED');
-  assert.equal(providerCalls.filter(call => call.childId === OLD).length, coldOldCalls);
+  await probeRetired('Retired after complete reload.');
   const activeCalls = providerCalls.filter(call => call.childId === activeId).length;
   stages.delete(activeId + ':work');
   await ctx.subagents.sendMessage(rootHandle.agent, activeId, [{ type: 'text', text: 'Continue after complete reload.' }], { signal });
@@ -484,6 +488,7 @@ async function runReplacement() {
   assert.equal(errors.length, 0, JSON.stringify(errors));
   check('fresh Loader/profile/JSONL reload mounts the original and candidate Presets before continuation, retains the current mapping, blocks old and permits new');
   await assertNativeAddressing(activeId, 'the retained replacement after full reload');
+  assertRetired();
   if (prior) {
     assert.equal(ctx.agentTeams.getTask(rootHandle.agent, prior.taskId).ownerId, prior.members.reviewer);
     migration.mark('cold-resume');
