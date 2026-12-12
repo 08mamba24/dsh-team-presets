@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { parseFeed, selectReleases, sourceDelta, fingerprint, shouldProbe, normalizeResult,
   publishVersion, makePlan, BASELINE, REVIEWED_INSTALLERS, renderIssue, applyPlanResults, normalizeNpmResult } from '../.github/scripts/upstream-compat.mjs';
 import { isolatedEnvironment } from '../.github/scripts/accept-upstream-host.mjs';
@@ -371,7 +374,7 @@ function planApi(issues = []) {
       assets: [{ name: 'plugin.tgz', digest: 'sha256:' + hash,
         browser_download_url: 'https://github.com/owner/repo/releases/download/v0.5.0-rc.7/plugin.tgz' }] }];
     if (path === 'repos/owner/repo/commits/main') return { sha: currentSha };
-    if (path === 'repos/owner/repo/commits/' + candidateSha) return { sha: candidateSha };
+    if ([currentSha, candidateSha].some(commit => path === 'repos/owner/repo/commits/' + commit)) return { sha: path.split('/').at(-1) };
     if (path.startsWith('repos/owner/repo/commits/')) return { sha };
     if (path.includes('/releases?')) return [{ tag_name: 'dsh-v0.2.2-rc.5', draft: false }];
     if (path.includes('/commits/')) return { sha: BASELINE.commit };
@@ -435,6 +438,112 @@ test('a repeated observation deduplicates every entrypoint without losing the pu
   assert.equal(again.cases.length, 0);
   assert.equal(again.npmCases.length, 0);
   assert.equal(again.states[BASELINE.version].observations['mac-arm64'].plugin.kind, 'release');
+});
+
+test('a queued default-branch run probes its own SHA and leaves advanced main for the next run', async () => {
+  const run = { eventName: 'schedule', ref: 'refs/heads/main', sha: currentSha };
+  const reads = [], base = planApi();
+  const api = async path => {
+    reads.push(path);
+    return path === 'repos/owner/repo/commits/main' ? { sha: candidateSha } : base(path);
+  };
+  const first = await makePlan({ api, repo: 'owner/repo', run, feedReader: testFeedReader });
+  assert.equal(first.plugins.current.commit, currentSha);
+  assert.ok(!reads.includes('repos/owner/repo/commits/main'));
+  assert.ok([...first.cases, ...first.npmCases].filter(c => c.entrypoint === 'current')
+    .every(c => c.plugin.commit === currentSha));
+  applyPlanResults(first, [...first.cases.map(verified), ...first.npmCases.map(npmPassed)],
+    'https://github.com/owner/repo/actions/runs/1');
+  const issue = { user: { login: 'github-actions[bot]' }, body: renderIssue(first.states[BASELINE.version]) };
+  const second = await makePlan({ api: planApi([issue]), repo: 'owner/repo',
+    run: { ...run, sha: candidateSha }, feedReader: testFeedReader });
+  assert.equal(second.cases.filter(c => c.entrypoint === 'current' && !c.control).length, 2);
+  assert.equal(second.npmCases.filter(c => c.entrypoint === 'current').length, 1);
+  assert.ok(second.cases.filter(c => c.entrypoint === 'current').every(c => c.plugin.commit === candidateSha));
+  assert.equal(second.cases.filter(c => c.entrypoint === 'published').length, 0);
+});
+
+test('default-branch run identity is exact for manual and push previews; feature previews retain main', async () => {
+  for (const eventName of ['workflow_dispatch', 'push']) {
+    const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader,
+      run: { eventName, ref: 'refs/heads/main', sha: candidateSha } });
+    assert.equal(plan.plugins.current.commit, candidateSha);
+  }
+  for (const sha of [undefined, 'main', 'abc']) await assert.rejects(() => makePlan({
+    api: planApi(), repo: 'owner/repo', feedReader: testFeedReader,
+    run: { eventName: 'schedule', ref: 'refs/heads/main', sha },
+  }), /run SHA/);
+  await assert.rejects(() => makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader,
+    run: { eventName: 'schedule', ref: 'refs/heads/main', sha: 'e'.repeat(40) } }), /did not resolve exactly/);
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', pluginRef: candidateSha,
+    feedReader: testFeedReader, run: { eventName: 'push', ref: 'refs/heads/compat/dsh-v0.3.0-rc.1', sha: candidateSha } });
+  assert.equal(plan.plugins.current.commit, currentSha);
+  assert.equal(plan.plugins.candidate.commit, candidateSha);
+  const manual = await makePlan({ api: planApi(), repo: 'owner/repo', pluginRef: candidateSha,
+    feedReader: testFeedReader, run: { eventName: 'workflow_dispatch', ref: 'refs/heads/main', sha: currentSha } });
+  assert.equal(manual.plugins.current.commit, currentSha);
+  assert.equal(manual.plugins.candidate.commit, candidateSha);
+});
+
+test('only consumer-trusted default-branch schedule and dispatch runs can write reusable Issue state', () => {
+  const run = { eventName: 'schedule', ref: 'refs/heads/main', sha: currentSha, defaultBranch: 'main' };
+  assert.equal(monitor.canPublishRun(run), true);
+  assert.equal(monitor.canPublishRun({ ...run, eventName: 'workflow_dispatch' }), true);
+  assert.equal(monitor.canPublishRun({ ...run, defaultBranch: 'trunk', ref: 'refs/heads/trunk' }), true);
+  for (const change of [{ eventName: 'push' }, { eventName: 'pull_request' },
+    { ref: 'refs/heads/compat/dsh-v0.3.0-rc.1' }, { ref: 'refs/tags/main' },
+    { sha: undefined }, { sha: 'main' }, { defaultBranch: undefined }]) {
+    assert.equal(monitor.canPublishRun({ ...run, ...change }), false);
+  }
+});
+
+test('the publish command keeps push previews out of the Issue cache even when writes are requested', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-monitor-publish-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = resolve('.github/scripts/upstream-compat.mjs');
+  // ghApi launches Node against this local API fixture; no network or credentials.
+  await writeFile(join(directory, 'api'), `
+    const fs = require('node:fs');
+    const path = process.argv[2], method = process.argv.includes('--method');
+    if (method) {
+      const body = JSON.parse(fs.readFileSync(0, 'utf8'));
+      fs.appendFileSync('writes.jsonl', JSON.stringify({ path, body }) + '\\n');
+      console.log(JSON.stringify({ number: 1, html_url: 'https://github.com/owner/repo/issues/1', ...body }));
+    } else if (path === 'repos/owner/repo') console.log(JSON.stringify({ default_branch: 'main' }));
+    else if (path.startsWith('repos/owner/repo/issues?')) console.log('[]');
+    else process.exit(2);
+  `);
+  const plan = await makePlan({ api: planApi(), repo: 'owner/repo', feedReader: testFeedReader });
+  await writeFile(join(directory, 'plan.json'), JSON.stringify(plan));
+  for (const [i, c] of [...plan.cases, ...plan.npmCases].entries()) {
+    await writeFile(join(directory, `${i}-result.json`), JSON.stringify(c.probe === 'npm' ? npmPassed(c) : verified(c)));
+  }
+  for (const [eventName, ref, writesExpected] of [
+    ['push', 'refs/heads/main', false],
+    ['workflow_dispatch', 'refs/heads/feature/check', false],
+    ['schedule', 'refs/heads/main', true],
+    ['workflow_dispatch', 'refs/heads/main', true],
+  ]) {
+    await writeFile(join(directory, 'writes.jsonl'), '');
+    const child = spawnSync(process.execPath, [script, 'publish'], { cwd: directory, encoding: 'utf8',
+      env: { ...process.env, GH_BIN: process.execPath, GH_TOKEN: '', COMPAT_OUTPUT_DIR: directory,
+        COMPAT_PUBLISH: 'true', GITHUB_REPOSITORY: 'owner/repo', GITHUB_EVENT_NAME: eventName,
+        GITHUB_REF: ref, GITHUB_SHA: currentSha, GITHUB_RUN_ID: '1', GITHUB_STEP_SUMMARY: '' } });
+    assert.equal(child.status, 0, child.stderr);
+    const writes = await readFile(join(directory, 'writes.jsonl'), 'utf8');
+    assert.equal(writes.length > 0, writesExpected, `${eventName} ${ref}`);
+    const summary = JSON.parse(await readFile(join(directory, 'summary.json'), 'utf8'));
+    assert.equal(summary.published.length > 0, writesExpected);
+    if (!writesExpected) assert.match(await readFile(join(directory, `preview-${BASELINE.version}.md`), 'utf8'), /Published plugin TGZ/);
+  }
+  await writeFile(join(directory, 'writes.jsonl'), '');
+  const mismatch = spawnSync(process.execPath, [script, 'publish'], { cwd: directory, encoding: 'utf8',
+    env: { ...process.env, GH_BIN: process.execPath, GH_TOKEN: '', COMPAT_OUTPUT_DIR: directory,
+      COMPAT_PUBLISH: 'true', GITHUB_REPOSITORY: 'owner/repo', GITHUB_EVENT_NAME: 'schedule',
+      GITHUB_REF: 'refs/heads/main', GITHUB_SHA: candidateSha, GITHUB_RUN_ID: '2', GITHUB_STEP_SUMMARY: '' } });
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /Current plugin does not match the publishing run SHA/);
+  assert.equal(await readFile(join(directory, 'writes.jsonl'), 'utf8'), '');
 });
 
 test('npm verdicts reject wrong identities, missing checks, failed cleanup and disguised timeouts', async () => {

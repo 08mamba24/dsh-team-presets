@@ -394,7 +394,14 @@ function priorEntrypoint(state, name) {
   return { observations: {}, controls: {} };
 }
 
-export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader = fetchArtifactHead, repo, tag, force = false, pluginRef,
+/** Match the maintenance reader's trusted GitHub run boundary. Pushes are previews. */
+export function canPublishRun({ eventName, ref, sha, defaultBranch }) {
+  return ['schedule', 'workflow_dispatch'].includes(eventName)
+    && typeof defaultBranch === 'string' && defaultBranch.length > 0
+    && ref === `refs/heads/${defaultBranch}` && SHA.test(sha ?? '');
+}
+
+export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader = fetchArtifactHead, repo, tag, force = false, pluginRef, run = {},
   now = Date.now() }) {
   repoName(repo);
   const [allReleases, issues, baseTree, repository, pluginReleases] = await Promise.all([
@@ -403,8 +410,14 @@ export async function makePlan({ api = ghApi, feedReader = fetchFeed, headReader
     pages(api, `repos/${repo}/releases`),
   ]);
   if (typeof repository.default_branch !== 'string' || !repository.default_branch) fail('Default branch unavailable');
-  const current = await api(`repos/${repo}/commits/${encodeURIComponent(repository.default_branch)}`);
+  // A queued run may start after main has advanced. Its code and receipt authority
+  // belong to the triggering SHA; branch previews can still inspect current main.
+  const defaultBranchRun = run.ref === `refs/heads/${repository.default_branch}`;
+  if (defaultBranchRun && !SHA.test(run.sha ?? '')) fail('Invalid default-branch run SHA');
+  const currentRef = defaultBranchRun ? run.sha : repository.default_branch;
+  const current = await api(`repos/${repo}/commits/${encodeURIComponent(currentRef)}`);
   if (!SHA.test(current.sha)) fail('Default branch did not resolve to an exact commit');
+  if (defaultBranchRun && current.sha !== run.sha) fail('Default-branch run SHA did not resolve exactly');
   const candidates = pluginReleases.filter(r => !r.draft && /^v\d/.test(r.tag_name)
     && VERSION.test(r.tag_name.slice(1))).sort((a, b) => compareVersions(b.tag_name.slice(1), a.tag_name.slice(1)));
   const latest = candidates.find(r => r.assets?.some(a => a.name.endsWith('.tgz')));
@@ -545,10 +558,11 @@ export function applyPlanResults(plan, raw, runUrl) {
 async function main() {
   const command = process.argv[2], directory = resolve(process.env.COMPAT_OUTPUT_DIR ?? 'compat-output');
   const repo = repoName(process.env.GITHUB_REPOSITORY ?? '08mamba24/dsh-team-presets');
+  const run = { eventName: process.env.GITHUB_EVENT_NAME, ref: process.env.GITHUB_REF, sha: process.env.GITHUB_SHA };
   await mkdir(directory, { recursive: true });
   if (command === 'plan') {
     let plan;
-    try { plan = await makePlan({ repo, tag: upstreamTagForTrigger({ tag: process.env.COMPAT_TAG,
+    try { plan = await makePlan({ repo, run, tag: upstreamTagForTrigger({ tag: process.env.COMPAT_TAG,
       eventName: process.env.GITHUB_EVENT_NAME, ref: process.env.GITHUB_REF }),
       pluginRef: process.env.COMPAT_PLUGIN_REF || undefined, force: process.env.COMPAT_FORCE === 'true' }); }
     catch (error) { plan = { status: 'infrastructure-error', repo, error: error.message, cases: [] }; process.exitCode = 1; }
@@ -559,13 +573,19 @@ async function main() {
   } else if (command === 'publish') {
     const plan = JSON.parse(await readFile(join(directory, 'plan.json'), 'utf8'));
     if (plan.repo !== repo) fail('Plan repository mismatch');
+    const repository = await ghApi(`repos/${repo}`);
+    const publish = process.env.COMPAT_PUBLISH === 'true'
+      && canPublishRun({ ...run, defaultBranch: repository.default_branch });
+    if (publish && plan.status === 'planned' && plan.plugins?.current?.commit !== run.sha) {
+      fail('Current plugin does not match the publishing run SHA');
+    }
     const issues = await pages(ghApi, `repos/${repo}/issues?state=all`);
     const runUrl = `https://github.com/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`;
     if (plan.status !== 'planned') {
       const title = '[upstream-compat] Monitor health';
       let issue = issues.find(i => i.title === title && i.user?.login === 'github-actions[bot]');
       const body = `Upstream observation could not complete. No compatibility claim was made.\n\n${plan.error}\n\n[Failed run](${runUrl})`;
-      if (process.env.COMPAT_PUBLISH === 'true') {
+      if (publish) {
         await ghApi(`repos/${repo}/issues${issue ? '/' + issue.number : ''}`,
           { method: issue ? 'PATCH' : 'POST', body: { title, body, ...(issue ? { state: 'open' } : {}) } });
       }
@@ -585,13 +605,13 @@ async function main() {
     await saveSummary();
     for (const version of touched) {
       const state = plan.states[version];
-      if (process.env.COMPAT_PUBLISH === 'true') {
+      if (publish) {
         const issue = await publishVersion(ghApi, repo, state, issues);
         published.push({ version, issue: issue.html_url, state: issue.state });
       } else await writeFile(join(directory, `preview-${version}.md`), renderIssue(state));
     }
     const health = issues.find(i => i.title === '[upstream-compat] Monitor health' && i.user?.login === 'github-actions[bot]' && i.state === 'open');
-    if (health && process.env.COMPAT_PUBLISH === 'true') await ghApi(`repos/${repo}/issues/${health.number}`, { method: 'PATCH', body: { state: 'closed' } });
+    if (health && publish) await ghApi(`repos/${repo}/issues/${health.number}`, { method: 'PATCH', body: { state: 'closed' } });
     await saveSummary();
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
       `## Upstream compatibility\n\n${published.map(p => `- [${p.version}](${p.issue}): ${p.state}`).join('\n') || 'No new observations; unchanged inputs were deduplicated.'}\n`);

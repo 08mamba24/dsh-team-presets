@@ -194,7 +194,7 @@ the installable TGZ and checksum as in the rc.7 release process.
    review/release/catalog links in the version Issue. Its platform report updates
    without creating another Issue for the same Harness version.
 
-Only the default-branch workflow publishes Issues. Pull requests run the monitor
+Only default-branch scheduled or manually dispatched runs publish Issues. Pull requests run the monitor
 unit tests; compatibility/feature pushes automatically append their exact pushed
 SHA as the candidate, exercise planning/platform/npm jobs, and upload report
 previews. Do not dispatch the same candidate again after such a push. The schedule becomes active after the workflow is merged into main.
@@ -243,6 +243,15 @@ upstream commit, plugin or validation generation; it is not evidence for changed
 inputs. Missing/mismatched reports remain pending or infrastructure failures.
 Do not infer compatibility from an Actions green badge, Issue closure, another
 entrypoint's result or npm success alone.
+
+Default-branch runs pin `current.plugin.commit` to their triggering `GITHUB_SHA`,
+including when main advances while the run is queued. Non-default-branch previews
+resolve main separately from the optional candidate. Only default-branch
+`schedule` and `workflow_dispatch` runs may write reusable Issue state; every
+push, including main, produces a preview. The publisher enforces this boundary
+in addition to the workflow condition and refuses a current SHA different from
+the publishing run. A later trusted run therefore cannot skip its first probe
+because an untrusted preview populated the cache.
 
 The reporter updates only the lane named by the planned case. It rejects duplicate
 receipts for one fingerprint. Published failures remain visible when main or a

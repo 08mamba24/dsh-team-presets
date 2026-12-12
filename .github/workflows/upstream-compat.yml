@@ -69,7 +69,7 @@ jobs:
           COMPAT_TAG: ${{ inputs.tag }}
           # A compatibility-branch push is already the exact candidate trigger.
           # Avoid a second manual dispatch of the same candidate matrix.
-          COMPAT_PLUGIN_REF: ${{ inputs.plugin_ref || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.sha) || '' }}
+          COMPAT_PLUGIN_REF: ${{ inputs.plugin_ref || (github.event_name == 'push' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && github.sha) || '' }}
           COMPAT_FORCE: ${{ inputs.force }}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -177,8 +177,8 @@ jobs:
         run: node .github/scripts/upstream-compat.mjs publish
         env:
           GH_TOKEN: ${{ github.token }}
-          # Feature pushes exercise all reads and workers but publish previews.
-          COMPAT_PUBLISH: ${{ github.ref == 'refs/heads/main' }}
+          # Match the maintenance reader: every push is a preview, including main.
+          COMPAT_PUBLISH: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
