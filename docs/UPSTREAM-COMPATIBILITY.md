@@ -160,9 +160,10 @@ successful upgrades and assertion failures.
 The reporter checks the entire version matrix, including cached observations,
 before writing results and again before closing an Issue. Data, handoff, seed
 and upgrade digests must be unique across scenarios, platforms and plugin
-builds. A collision invalidates both migration results. Ordinary suite and
-classification receipts can repeat across jobs, but borrowing one invalidates
-the migration that used it. These conflicts are receipt infrastructure errors.
+builds. A collision invalidates both migration results. Ordinary suite,
+classification and npm interface receipts can repeat across jobs. Borrowing
+one invalidates only the migration that used it, preserving the original
+check's verdict. These conflicts are receipt infrastructure errors.
 
 The seed installer, executable and archive must match the
 separate rc.5 control for the same entrypoint and platform. The control and the
