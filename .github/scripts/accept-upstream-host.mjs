@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, parse } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { classifyProbe, failureAssertions, CLASSIFICATION_PROBES, suitesFor, migrationCoverageFor } from './upstream-contract.mjs';
+import { classifyProbe, failureAssertions, CLASSIFICATION_PROBES, suitesFor, migrationCoverageFor, legacyMigrationSuites, REVIEWED_INSTALLERS } from './upstream-contract.mjs';
+
+import { bindPackage, cachedControl, claimApplication, hashFile, isVerifiedMigration, isMigrationFailure, MIGRATION_SCENARIOS,
+  LEGACY_SHA256, prepareMigration } from './host-migration.mjs';
+export { hashFile };
 
 export function isolatedEnvironment(lab, resources, platform = process.platform, source = process.env) {
   const home = join(lab, 'home'), temporary = join(lab, 'tmp');
@@ -29,12 +32,6 @@ export function isolatedEnvironment(lab, resources, platform = process.platform,
     npm_config_globalconfig: join(lab, 'global-npmrc'), npm_config_store_dir: join(lab, 'pnpm-store'),
     npm_config_enable_global_virtual_store: 'false',
   };
-}
-
-export async function hashFile(path, algorithm = 'sha256', encoding = 'hex') {
-  const hash = createHash(algorithm);
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest(encoding);
 }
 
 export async function download(url, destination, expected, algorithm = 'sha256', encoding = 'hex') {
@@ -93,6 +90,99 @@ async function requireProof(outcome, receipt, sourceHead, path, stage, suite, ha
       assertions: failureAssertions(receipt) } } : {}) });
 }
 
+const MAC_APP = '/Applications/DeepSeek Harness.app';
+const MAC_RESOURCES = join(MAC_APP, 'Contents', 'Resources');
+
+async function extractDesktop(dir, asset, env, scope) {
+  const payload = join(dir, 'payload'), install = join(dir, 'install');
+  await mkdir(payload); await mkdir(install);
+  const save = path => download(asset.url, path, asset.sha512 ?? asset.sha256,
+    asset.sha512 ? 'sha512' : 'sha256', asset.sha512 ? 'base64' : 'hex');
+  const cache = process.env.COMPAT_CONTROL_CACHE;
+  const control = REVIEWED_INSTALLERS[scope.target];
+  let installer;
+  if (cache && asset.url === control.url && asset.sha256 === control.sha256) {
+    installer = await cachedControl(cache, process.env.RUNNER_TEMP, control, save);
+  } else {
+    installer = join(dir, 'official.' + (asset.format ?? (process.platform === 'darwin' ? 'zip' : 'exe')));
+    await save(installer);
+  }
+  const installerSha256 = await hashFile(installer);
+  const installerSha512 = await hashFile(installer, 'sha512', 'base64');
+  const options = { env, cwd: dir };
+  if (process.platform === 'darwin') {
+    if (asset.format === 'dmg') {
+      const mount = join(dir, 'mount');
+      await mkdir(mount);
+      await run('/usr/bin/hdiutil', ['attach', installer, '-readonly', '-nobrowse', '-mountpoint', mount], options);
+      scope.mounted = mount;
+    } else await run('/usr/bin/ditto', ['-x', '-k', installer, payload], options);
+    const base = scope.mounted ?? payload;
+    assert.deepEqual((await readdir(base)).filter(n => n.endsWith('.app')), ['DeepSeek Harness.app']);
+    const source = join(base, 'DeepSeek Harness.app');
+    assert.ok((await lstat(source)).isDirectory());
+    return { source, exe: join(MAC_APP, 'Contents', 'MacOS', 'DeepSeek Harness'), resources: MAC_RESOURCES,
+      executableSha256: await hashFile(join(source, 'Contents', 'MacOS', 'DeepSeek Harness')),
+      archiveSha256: await hashFile(join(source, 'Contents', 'Resources', 'app.asar')), installerSha256, installerSha512 };
+  }
+  const sevenZip = 'C:\\Program Files\\7-Zip\\7z.exe';
+  await run(sevenZip, ['x', installer, '-o' + payload, '-y', '$PLUGINSDIR/app-64.7z'], options);
+  await run(sevenZip, ['x', join(payload, '$PLUGINSDIR', 'app-64.7z'), '-o' + install, '-y'], options);
+  const resources = join(install, 'resources');
+  return { exe: join(install, 'DeepSeek Harness.exe'), resources,
+    executableSha256: await hashFile(join(install, 'DeepSeek Harness.exe')),
+    archiveSha256: await hashFile(join(resources, 'app.asar')), installerSha256, installerSha512 };
+}
+
+async function activateDesktop(desktop, scope, options) {
+  if (desktop.source) {
+    scope.release = await claimApplication(MAC_APP);
+    for (const name of await readdir(desktop.source)) {
+      await cp(join(desktop.source, name), join(MAC_APP, name),
+        { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+    }
+    if (scope.mounted) {
+      await run('/usr/bin/hdiutil', ['detach', scope.mounted], options);
+      delete scope.mounted;
+    }
+  }
+  assert.equal(await hashFile(join(desktop.resources, 'app.asar')), desktop.archiveSha256);
+  assert.equal(await hashFile(desktop.exe), desktop.executableSha256);
+}
+
+async function legacyPackage(lab, env, scenario) {
+  const version = scenario === 'rc7-multi-role' ? '0.5.0-rc.7' : '0.5.0-rc.6';
+  const dir = join(lab, version), tgz = dir + '.tgz', plugin = join(dir, 'package');
+  await mkdir(dir);
+  const url = 'https://github.com/08mamba24/dsh-team-presets/releases/download/v' + version
+    + '/dsh-subagent-live-rc2-local-' + version + '.tgz';
+  await download(url, tgz, LEGACY_SHA256[scenario]);
+  await run(process.platform === 'win32' ? join(env.SystemRoot, 'System32', 'tar.exe') : '/usr/bin/tar',
+    ['-xzf', tgz, '-C', dir], { env, cwd: lab });
+  const metadata = JSON.parse(await readFile(join(plugin, 'package.json'), 'utf8'));
+  assert.equal(metadata.name, 'dsh-subagent-live-rc2-local');
+  assert.equal(metadata.version, version);
+  return { plugin, check: await bindPackage(plugin, tgz, LEGACY_SHA256[scenario]) };
+}
+
+// Classify the original errors first. The public receipt is intentionally
+// limited to diagnostic codes and module names, never paths or actual values.
+function publicError(error) {
+  return { message: 'Native check failed',
+    ...(/^[A-Z][A-Z0-9_]{1,63}$/.test(error.code) && { code: error.code }),
+    ...(error.name && { name: /^(?:@deepseek-ai\/[-a-z0-9/]+|[A-Za-z]+Error)$/.test(error.name) ? error.name : 'NativeError' }),
+    ...(Array.isArray(error.provenance) && { provenance: error.provenance.map(publicError) }) };
+}
+
+export function publicReceipt(result) {
+  if (result.contract?.errors) result.contract.errors = result.contract.errors.map(publicError);
+  if (result.contract?.setupError) result.contract.setupError = publicError(result.contract.setupError);
+  for (const check of [result, ...(result.classificationChecks ?? [])]) {
+    if (check.failureProof) check.failureProof.assertions = check.failureProof.assertions.map(publicError);
+  }
+  return result;
+}
+
 async function main() {
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Real Host installation is restricted to disposable GitHub runners');
   const c = JSON.parse(process.env.COMPAT_CASE);
@@ -105,7 +195,8 @@ async function main() {
   // Windows TEMP may use an 8.3 alias. One canonical path prevents duplicate
   // native module/Service identities across CLI, Loader and child fixtures.
   const lab = await realpath(await mkdtemp(join(tmpdir(), 'dsh-upstream-')));
-  let installedMac = false, mounted = false, stage = 'prepare';
+  const scope = { target: c.target };
+  let stage = 'prepare';
   try {
     assert.ok(c.target === 'mac-arm64' && process.platform === 'darwin' && process.arch === 'arm64'
       || c.target === 'win-x64' && process.platform === 'win32' && process.arch === 'x64', 'Wrong platform runner');
@@ -114,41 +205,14 @@ async function main() {
       result.reason = c.pendingReason; result.stage = 'artifact';
       return;
     }
-    const install = join(lab, 'install'), payload = join(lab, 'payload');
-    for (const dir of ['home', 'tmp', 'harness', 'agents', 'workspace', 'install', 'payload', 'plugin', 'legacy']) await mkdir(join(lab, dir));
+    for (const dir of ['home', 'tmp', 'harness', 'agents', 'workspace', 'plugin']) await mkdir(join(lab, dir));
     await writeFile(join(lab, 'npmrc'), '', { flag: 'wx' });
     await writeFile(join(lab, 'global-npmrc'), '', { flag: 'wx' });
-    let resources = process.platform === 'darwin' ? '/Applications/DeepSeek Harness.app/Contents/Resources' : join(install, 'resources');
-    let env = isolatedEnvironment(lab, resources);
-    stage = 'download';
-    const installer = join(lab, c.artifact.format === 'dmg' ? 'official.dmg' : process.platform === 'darwin' ? 'official.zip' : 'official.exe');
-    result.installerSha256 = await download(c.artifact.url, installer, c.artifact.sha512 ?? c.artifact.sha256,
-      c.artifact.sha512 ? 'sha512' : 'sha256', c.artifact.sha512 ? 'base64' : 'hex');
-    result.installerSha512 = await hashFile(installer, 'sha512', 'base64');
+    const env = isolatedEnvironment(lab, process.platform === 'darwin' ? MAC_RESOURCES : join(lab, 'install', 'resources'));
     stage = 'extract';
-    if (process.platform === 'darwin') {
-      try { await access('/Applications/DeepSeek Harness.app'); throw new Error('Refusing to replace an existing Host'); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-      let appRoot = payload;
-      if (c.artifact.format === 'dmg') {
-        appRoot = join(lab, 'mount'); await mkdir(appRoot);
-        await run('/usr/bin/hdiutil', ['attach', installer, '-readonly', '-nobrowse', '-mountpoint', appRoot], { env, cwd: lab });
-        mounted = true;
-      } else await run('/usr/bin/ditto', ['-x', '-k', installer, payload], { env, cwd: lab });
-      const apps = (await readdir(appRoot)).filter(name => name.endsWith('.app'));
-      assert.deepEqual(apps, ['DeepSeek Harness.app']);
-      installedMac = true;
-      await cp(join(appRoot, apps[0]), '/Applications/DeepSeek Harness.app',
-        { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
-      if (mounted) { await run('/usr/bin/hdiutil', ['detach', appRoot], { env, cwd: lab }); mounted = false; }
-    } else {
-      // 7z is installed on the standard Windows runner; no installer or GUI runs.
-      const sevenZip = 'C:\\Program Files\\7-Zip\\7z.exe';
-      await run(sevenZip, ['x', installer, '-o' + payload, '-y', '$PLUGINSDIR/app-64.7z'], { env, cwd: lab });
-      await run(sevenZip, ['x', join(payload, '$PLUGINSDIR', 'app-64.7z'), '-o' + install, '-y'], { env, cwd: lab });
-    }
-    const exe = process.platform === 'darwin' ? '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' : join(install, 'DeepSeek Harness.exe');
-    result.archiveSha256 = await hashFile(join(resources, 'app.asar'));
+    const desktop = await extractDesktop(lab, c.artifact, env, scope);
+    const { exe, resources, installerSha256, installerSha512, archiveSha256 } = desktop;
+    Object.assign(result, { installerSha256, installerSha512, archiveSha256 });
     const runtime = join(resources, 'app.asar', 'dsh');
     const pluginDirectory = join(lab, 'plugin');
     const pluginTgz = join(lab, 'plugin.tgz');
@@ -161,7 +225,7 @@ async function main() {
         ? join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
         : join(dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
       await run(process.execPath, [npm, 'pack', '--ignore-scripts', '--pack-destination', pluginDirectory],
-        { env, cwd: candidate, log: join(output, 'candidate-pack.log') });
+        { env, cwd: candidate, log: join(lab, 'candidate-pack.log') });
       const packed = (await readdir(pluginDirectory)).filter(name => name.endsWith('.tgz'));
       assert.equal(packed.length, 1);
       await cp(join(pluginDirectory, packed[0]), pluginTgz);
@@ -172,12 +236,28 @@ async function main() {
     const plugin = join(pluginDirectory, 'package');
     const { hostVersionForArchive } = await import(pathToFileURL(join(plugin, 'src', 'host-support.js')).href);
     result.admission = hostVersionForArchive(result.archiveSha256) === c.version ? 'reviewed' : 'unreviewed';
-    stage = 'contract';
-    const contractReceipt = join(output, 'runtime-contract.json');
-    const inspector = join(dirname(fileURLToPath(import.meta.url)), 'inspect-upstream-runtime.mjs');
     const sourceHead = 'tgz-sha256:' + result.pluginSha256;
+    let migration;
+    if (c.version === '0.3.0-rc.1' && result.admission === 'reviewed') {
+      stage = 'migration';
+      const dir = join(lab, 'seed'); await mkdir(dir);
+      const baseline = await extractDesktop(dir, REVIEWED_INSTALLERS[c.target], env, scope);
+      const legacy = { rc6: await legacyPackage(lab, env, 'rc6-changed'), rc7: await legacyPackage(lab, env, 'rc7-multi-role') };
+      migration = await prepareMigration({ lab, target: c.target, sourceHead, plugin, run, requireProof,
+        checkPlugin: await bindPackage(plugin, pluginTgz, result.pluginSha256), legacy, isolatedEnvironment });
+      await activateDesktop(baseline, scope, { env, cwd: lab });
+      await migration.seed(baseline);
+      await scope.release?.();
+      delete scope.release;
+    }
+    stage = 'extract';
+    await activateDesktop(desktop, scope, { env, cwd: lab });
+    result.executableSha256 = desktop.executableSha256;
+    stage = 'contract';
+    const contractReceipt = join(lab, 'runtime-contract.json');
+    const inspector = join(dirname(fileURLToPath(import.meta.url)), 'inspect-upstream-runtime.mjs');
     const inspected = await run(exe, ['--expose-internals', inspector,
-      runtime, contractReceipt, '', sourceHead], { env, cwd: lab, log: join(output, 'contract.log'), allowFailure: true });
+      runtime, contractReceipt, '', sourceHead], { env, cwd: lab, log: join(lab, 'contract.log'), allowFailure: true });
     result.contract = await readProof(contractReceipt);
     await requireProof(inspected, result.contract, sourceHead, contractReceipt, 'contract', 'contract', inspector);
     if (result.admission !== 'reviewed') {
@@ -189,11 +269,11 @@ async function main() {
     stage = 'install';
     const cli = join(runtime, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
     const cliRun = async (label, args) => run(exe, ['--expose-internals', cli, 'plugin', '--profile', 'desktop', ...args],
-      { env, cwd: join(lab, 'workspace'), log: join(output, label + '.log') });
+      { env, cwd: join(lab, 'workspace'), log: join(lab, label + '.log') });
     stage = 'profile';
     await run(exe, ['--expose-internals', inspector,
-      runtime, join(output, 'profile-initialization.json'), join(lab, 'harness', 'profiles', 'desktop'), sourceHead],
-      { env, cwd: lab, log: join(output, 'profile-initialization.log') });
+      runtime, join(lab, 'profile-initialization.json'), join(lab, 'harness', 'profiles', 'desktop'), sourceHead],
+      { env, cwd: lab, log: join(lab, 'profile-initialization.log') });
     stage = 'install';
     await cliRun('install', ['add', 'file:' + pluginTgz, '--offline', '--ignore-scripts']);
     const installed = join(lab, 'harness', 'profiles', 'desktop', 'node_modules', 'dsh-subagent-live-rc2-local');
@@ -206,25 +286,19 @@ async function main() {
       version: metadata.version, bundleActivated: profile.dsh?.profile?.bundles?.includes(metadata.name) === true };
     assert.ok(result.install.passed);
     assert.ok(result.install.bundleActivated);
-    if (suitesFor(c.version).includes('legacy-changed')) {
-      const legacyTgz = join(lab, 'legacy.tgz');
-      await download('https://github.com/08mamba24/dsh-team-presets/releases/download/v0.5.0-rc.6/dsh-subagent-live-rc2-local-0.5.0-rc.6.tgz',
-        legacyTgz, '2cf65d1b843ead3b5fc051df2f1b6f8027022c4ecabb1d9d0375173cfd47f03d');
-      await run(process.platform === 'win32' ? join(env.SystemRoot, 'System32', 'tar.exe') : '/usr/bin/tar',
-        ['-xzf', legacyTgz, '-C', join(lab, 'legacy')], { env, cwd: lab });
-    }
+    const baseline = suitesFor(c.version).includes('legacy-changed') ? await legacyPackage(lab, env, 'rc6-changed') : undefined;
     stage = 'native';
     const suites = [ ['admission', 'accept-native-admission.mjs'], ['store', 'accept-native-replacement-store.mjs'],
       ['addressing', 'probe-native-team-addressing.mjs'], ['role-tools', 'probe-native-role-tools.mjs'],
       ['multi-role', 'accept-native-multi-role.mjs'], ['replacement', 'accept-native-replacement.mjs'],
-      ['legacy-changed', 'accept-native-replacement.mjs', join(lab, 'legacy', 'package')],
-      ['legacy-unchanged', 'accept-native-replacement.mjs', join(lab, 'legacy', 'package'), 'unchanged'] ]
+      ['legacy-changed', 'accept-native-replacement.mjs', baseline?.plugin],
+      ['legacy-unchanged', 'accept-native-replacement.mjs', baseline?.plugin, 'unchanged'] ]
       .filter(([name]) => suitesFor(c.version).includes(name));
     for (const [name, script, ...extra] of suites) {
-      const receipt = join(output, name + '.json');
+      const receipt = join(lab, name + '.json');
       const harness = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', script);
       const executed = await run(exe, ['--expose-internals', harness, runtime, installed, receipt,
-        'tgz-sha256:' + result.pluginSha256, ...extra], { env, cwd: join(lab, 'workspace'), log: join(output, name + '.log'), allowFailure: true });
+        'tgz-sha256:' + result.pluginSha256, ...extra], { env, cwd: join(lab, 'workspace'), log: join(lab, name + '.log'), allowFailure: true });
       const evidence = await readProof(receipt);
       await requireProof(executed, evidence, sourceHead, receipt, 'native', name, harness);
       assert.ok(evidence.checks.length > 0 && evidence.checks.every(check => check.passed === true));
@@ -234,9 +308,9 @@ async function main() {
       if (name === 'addressing') {
         result.classificationChecks = [];
         for (const [label, fault, expected] of CLASSIFICATION_PROBES) {
-          const faultReceipt = join(output, label + '.json');
+          const faultReceipt = join(lab, label + '.json');
           const outcome = await run(exe, ['--expose-internals', harness, runtime, installed, faultReceipt, sourceHead, fault],
-            { env, cwd: join(lab, 'workspace'), log: join(output, label + '.log'), allowFailure: true });
+            { env, cwd: join(lab, 'workspace'), log: join(lab, label + '.log'), allowFailure: true });
           const proof = await readProof(faultReceipt);
           assert.equal(outcome.code, 1); assert.equal(outcome.signal, null); assert.equal(outcome.timedOut, false);
           assert.equal(proof?.sourceHead, sourceHead); assert.equal(proof.passed, false);
@@ -259,11 +333,16 @@ async function main() {
         }
       }
     }
+    if (migration) {
+      stage = 'migration';
+      result.migrationCoverage = await migration.upgrade(desktop, installed);
+      result.suites.push(...legacyMigrationSuites(result.migrationCoverage));
+    }
     stage = 'uninstall';
     await cliRun('uninstall', ['remove', 'dsh-subagent-live-rc2-local']);
     result.status = 'verified'; result.stage = 'complete';
     result.nativeChecksPassed = true;
-    result.migrationCoverage = migrationCoverageFor(c.version);
+    result.migrationCoverage ??= migrationCoverageFor(c.version);
     if (result.migrationCoverage.status !== 'verified') {
       result.status = 'needs-review'; result.candidateChecksPassed = true;
       result.reason = 'Native core checks passed; cross-version legacy migration remains not verified';
@@ -271,16 +350,33 @@ async function main() {
   } catch (error) {
     result.status = error.compatibilityFailure === true ? 'incompatible' : 'infrastructure-error';
     if (error.failureProof) result.failureProof = error.failureProof;
-    result.reason = error.message.replaceAll(lab, '<isolated-lab>').slice(0, 500); result.stage = stage;
+    if (error.diagnostic) result.migrationDiagnostic = error.diagnostic;
+    result.stage = error.failureProof?.stage ?? stage;
+    result.reason = result.status === 'incompatible'
+      ? 'Source-bound assertion failed in ' + error.failureProof.suite
+      : 'Isolated check failed at ' + stage + (/^[A-Z_]+$/.test(error.code) ? ' (' + error.code + ')' : '');
   } finally {
     try {
-      if (mounted) await run('/usr/bin/hdiutil', ['detach', join(lab, 'mount')],
-        { env: isolatedEnvironment(lab, '/Applications/DeepSeek Harness.app/Contents/Resources'), cwd: lab });
-      if (installedMac) await rm('/Applications/DeepSeek Harness.app', { recursive: true });
-      await rm(lab, { recursive: true }); result.isolatedDataRemoved = true;
-    } catch (error) { result.status = 'infrastructure-error'; result.reason = 'Isolated cleanup failed: ' + error.code; }
-    await writeFile(join(output, 'result.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
-    console.log(JSON.stringify({ target: result.target, version: result.version, status: result.status, stage: result.stage }));
+      try { await scope.release?.(); }
+      finally {
+        if (scope.mounted) await run('/usr/bin/hdiutil', ['detach', scope.mounted],
+          { env: isolatedEnvironment(lab, MAC_RESOURCES), cwd: lab });
+        await rm(lab, { recursive: true });
+      }
+      result.isolatedDataRemoved = true;
+      if (result.status === 'verified' && c.version === '0.3.0-rc.1') {
+        assert.ok(isVerifiedMigration(result.migrationCoverage, result), 'Incomplete migration receipt');
+      } else if (result.status === 'incompatible' && MIGRATION_SCENARIOS.includes(result.failureProof?.suite)) {
+        assert.ok(isMigrationFailure(result.failureProof, result), 'Incomplete migration failure proof');
+      }
+    } catch {
+      result.status = 'infrastructure-error';
+      result.reason = result.isolatedDataRemoved ? 'Incomplete migration receipt' : 'Isolated cleanup failed';
+      delete result.migrationCoverage;
+      delete result.failureProof;
+    }
+    await writeFile(join(output, 'result.json'), JSON.stringify(publicReceipt(result), null, 2) + '\n', { flag: 'wx' });
+    console.log(JSON.stringify({ target: result.target, version: result.version, status: result.status, stage: result.stage, migrationDiagnostic: result.migrationDiagnostic }));
     if (['incompatible', 'infrastructure-error'].includes(result.status)) process.exitCode = 1;
   }
 }

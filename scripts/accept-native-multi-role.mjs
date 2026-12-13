@@ -1,3 +1,4 @@
+import { beginMigration, migrationStep, seedTeam, verifyRestoredTeam } from './native-migration.mjs';
 import { nativeRuntime, nativeAgentRows, setNativeRoutes } from './native-runtime.mjs';
 /** Official Web profile multi-member acceptance with a local scripted provider and temporary data. */
 import assert from 'node:assert/strict';
@@ -16,6 +17,10 @@ const receipt = resolve(process.argv[4] ?? 'native-multi-role.json');
 const sourceHead = process.argv[5] ?? 'working-tree';
 const legacyPlugin = process.argv[6] && resolve(process.argv[6]);
 const unchangedLegacyDefaults = process.argv[7] === 'unchanged';
+
+const migration = await beginMigration({ lab: process.env.DSH_MULTI_ROLE_ACCEPT_LAB, runtime, legacyPlugin, sourceHead,
+  scenario: 'rc7-multi-role' });
+const activePlugin = migration?.seed ? legacyPlugin : plugin;
 
 // Profile boot resolves home paths and environment-backed providers during
 // import. Relaunch before importing runtime modules, with only laboratory
@@ -79,22 +84,25 @@ if (process.env.DSH_MULTI_ROLE_ACCEPT_LAB === undefined) {
 const require = createRequire(join(runtime, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
 const native = await nativeRuntime(load);
+if (migration) assert.equal(Boolean(native.ToolStep), !migration.seed, 'unexpected host tool API');
 const [boot, { PROFILE_TEMPLATES }, { runProfile }, { createLaunchEnvironmentSnapshot }, { defineTool }] = await Promise.all([
   load('dsh-app-boot'), load('dsh-official-bundles'), load('dsh/profile-boot'), load('dsh-launch-environment'), load('dsh-tools'),
 ]);
 const fromPlugin = path => import(pathToFileURL(join(plugin, path)).href);
-const [{ REPLACEMENT_OWNER }, { pollReplacement, ownSessionEvents }, roleTemplates] = await Promise.all([
+const [{ REPLACEMENT_OWNER }, { pollReplacement, ownSessionEvents }, roleTemplates] = migration?.seed
+  ? [{ REPLACEMENT_OWNER: 'dsh-native-current-team' }, {}, undefined]
+  : await Promise.all([
   fromPlugin('src/replacement-store.js'), fromPlugin('src/replacement-native.js'), fromPlugin('src/role-templates.js'),
 ]);
 const lab = process.env.DSH_MULTI_ROLE_ACCEPT_LAB, workspace = join(lab, 'workspace');
 assert.equal(process.env.DSH_HOME, join(lab, 'harness'));
-const packageName = JSON.parse(await readFile(join(plugin, 'package.json'), 'utf8')).name;
+const packageName = JSON.parse(await readFile(join(activePlugin, 'package.json'), 'utf8')).name;
 const timeoutMs = 10000, signal = AbortSignal.timeout(180000);
 const routeOf = name => ({ provider: 'isolated-provider', model: name + '-model', reasoningEffort: 'max' });
 const checks = [], errors = [], expectedErrors = [], providerCalls = [], bodies = [], visible = [], starts = [], configurationCatalogs = [];
 const steps = new Map(), behavior = new Map(), approvalRequests = [];
 let approvalOutcome = 'allowed-once', forceConfigApproval = false;
-let ROOT = 'session-' + randomUUID(), ctx, rootHandle, profileDir, patchPath, records, workTaskId;
+let ROOT = migration?.previous?.ROOT ?? 'session-' + randomUUID(), ctx, rootHandle, profileDir, patchPath, records, workTaskId;
 let scenario = 'launch', profileCase = 'multi-role-current';
 const check = (name, evidence = {}) => checks.push({ name, passed: true, ...evidence });
 const record = () => records?.()[ROOT];
@@ -153,7 +161,7 @@ async function* stream(request) {
   yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
   yield { type: 'finish', reason: { kind: 'stop' } };
 }
-async function startFixture({ resume = false, legacy = false, initialTemplate } = {}) {
+const startFixture = migrationStep(migration, 'setupError', async function ({ resume = false, legacy = false, initialTemplate } = {}) {
   const selectedPlugin = legacy ? legacyPlugin : plugin;
   const nextProfile = join(lab, 'harness', 'profiles', legacy ? 'multi-role-rc7' : profileCase);
   boot.initProfile(nextProfile, [...PROFILE_TEMPLATES.web.bundles, packageName]);
@@ -221,21 +229,19 @@ async function startFixture({ resume = false, legacy = false, initialTemplate } 
     // human decision. Production modes and approval code are unchanged.
     return forceConfigApproval && input.session === rootHandle.agent.session ? { ...resolved, mode: 'workspace-write' } : resolved;
   };
-
-
-}
-async function boundedCleanup() {
+});
+const boundedCleanup = migrationStep(migration, 'cleanupError', async function () {
   let timer;
   try {
     await Promise.race([stopFixture(), new Promise((_, reject) => {
       timer = setTimeout(() => reject(Object.assign(new Error('NATIVE_MULTI_ROLE_CLEANUP_TIMEOUT'), { code: 'NATIVE_MULTI_ROLE_CLEANUP_TIMEOUT' })), 15000);
     })]);
   } finally { clearTimeout(timer); }
-}
-async function stopFixture() {
+});
+const stopFixture = migrationStep(migration, 'cleanupError', async function () {
   if (rootHandle) { await rootHandle.agent.whenIdle(); await rootHandle.dispose(); rootHandle = undefined; }
   if (ctx) { const previous = ctx; ctx = undefined; await previous.fiber.dispose(); }
-}
+});
 async function command(text) {
   const result = (await ctx.commands.execute(rootHandle.agent, '/dsh-team ' + text, [], signal)).result;
   let value; try { value = JSON.parse(result.text); } catch { value = { text: result.text }; }
@@ -400,7 +406,7 @@ async function reassign(id, owner) {
   const task = ctx.agentTeams.getTask(rootHandle.agent, id);
   return ctx.agentTeams.updateTask(rootHandle.agent, { taskId: id, expectedRevision: task.revision, action: 'reassign', owner }, signal);
 }
-try {
+async function runCurrentTeam() {
   const template = multiTemplate();
   await startFixture();
   check('official initProfile/runProfile loads real current-entry Schema.dict and unmodified Web Standard');
@@ -521,30 +527,123 @@ try {
   check('removed original and replacement members remain fenced and hidden after a fresh Loader/registry/JSONL reload');
   await stopFixture();
   await verifySoloFactory();
-  if (legacyPlugin && !native.ToolStep) {
-    profileCase = 'multi-role-upgraded-rc7';
-    ROOT = 'session-' + randomUUID(); profileDir = undefined; scenario = 'legacy-launch';
+  if (legacyPlugin && !native.ToolStep) await runLegacyTeam(researcher);
+}
+
+function legacyDefaults() {
+  const row = ctx.settings.describe({ redactSecrets: true }).find(entry => entry.ns === REPLACEMENT_OWNER);
+  return JSON.parse(JSON.stringify(row.value.template));
+}
+
+async function runLegacyTeam(researcher) {
+  profileCase = 'multi-role-upgraded-rc7'; scenario = 'legacy-launch';
+  const prior = migration?.previous;
+  let oldIds, oldTasks, oldBinding;
+  if (!prior) {
+    ROOT = 'session-' + randomUUID(); profileDir = undefined;
     const legacy = JSON.parse(await readFile(join(legacyPlugin, 'examples/team-template.json'), 'utf8'));
     for (const m of legacy.members) Object.assign(m, { provider: 'isolated-provider', model: m.name + '-model', reasoning_effort: 'max',
       native_tool_allowlist: ['team_task_get', 'team_task_update'], prompt: 'Confirm ready and stop.' });
     await startFixture({ legacy: true, initialTemplate: legacy });
     const oldLaunch = await command('launch'); assert.equal(oldLaunch.ok, true, JSON.stringify(oldLaunch));
-    const oldIds = oldLaunch.members.map(row => row.id), oldTasks = taskSnapshot(), oldBinding = record().baseBinding;
-    await stopFixture(); await startFixture({ resume: true });
-    assert.equal(record().baseBinding, oldBinding); assert.deepEqual(taskSnapshot(), oldTasks);
-    const oldNames = (await ctx.subagents.listDescendants(ROOT, signal)).filter(row => row.depth === 1).map(row => row.id);
-    assert.deepEqual(oldNames.sort(), oldIds.sort());
-    const legacyAdded = await membership({ action: 'add', member: researcher });
-    assert.equal(legacyAdded.ok, true, JSON.stringify(legacyAdded)); assert.equal(record().baseBinding, oldBinding);
-    check('an actual published rc.7 two-member team migrates from its original Settings/JSONL and expands only by explicit add', { oldIds, newChildId: legacyAdded.childId });
+    oldIds = oldLaunch.members.map(row => row.id); oldBinding = record().baseBinding;
+    if (migration?.seed) {
+      check('published rc.7 launched its original two-member team on the old host');
+      const seed = await seedTeam(ctx, rootHandle.agent, oldLaunch, signal);
+      const defaults = legacyDefaults();
+      await boundedCleanup();
+      await migration.save({ ...seed, oldBinding, defaults });
+      check('the original reviewer owns a native task before host shutdown');
+      migration.mark('legacy-launch', 'owned-task');
+      return;
+    }
+    oldTasks = taskSnapshot();
     await stopFixture();
+  } else {
+    profileDir = join(lab, 'harness', 'profiles', 'multi-role-rc7');
+    patchPath = join(profileDir, 'cordis.patch.yml');
+    oldIds = Object.values(prior.members); oldTasks = prior.oldTasks; oldBinding = prior.oldBinding;
   }
+  await startFixture({ resume: true });
+  assert.equal(record().baseBinding, oldBinding);
+  const children = async () => (await ctx.subagents.listDescendants(ROOT, signal)).filter(row => row.depth === 1).map(row => row.id);
+  if (prior) {
+    verifyRestoredTeam(prior, { root: rootHandle.agent.session.id, children: await children(), tasks: taskSnapshot() });
+    check('rc.7 sessions resume with exactly the original child ids');
+    check('rc.7 tasks keep their native owners and revisions');
+    assert.deepEqual(legacyDefaults(), prior.defaults);
+    check('the original binding and future defaults survive the host transition');
+    migration.mark('identity', 'task-owner', 'defaults');
+    const allowed = ctx.get('subagentModelSelection').allowedRoutes();
+    const reduced = allowed.filter(route => route.model !== researcher.model);
+    assert.equal(reduced.length, allowed.length - 1);
+    const before = structuredClone(record()), calls = providerCalls.length;
+    await setNativeRoutes(ctx, reduced);
+    const denied = await membership({ action: 'add', member: researcher });
+    assert.equal(denied.code, 'SESSION_ROUTE_NOT_AUTHORIZED', JSON.stringify(denied));
+    assert.equal(providerCalls.length, calls);
+    assert.deepEqual(record(), before);
+    assert.deepEqual((await children()).sort(), [...oldIds].sort());
+    await setNativeRoutes(ctx, allowed);
+  } else {
+    assert.deepEqual(taskSnapshot(), oldTasks);
+    assert.deepEqual((await children()).sort(), [...oldIds].sort());
+  }
+  const legacyAdded = await membership({ action: 'add', member: researcher });
+  assert.equal(legacyAdded.ok, true, JSON.stringify(legacyAdded)); assert.equal(record().baseBinding, oldBinding);
+  check('an actual published rc.7 two-member team migrates from its original Settings/JSONL and expands only by explicit add', { oldIds, newChildId: legacyAdded.childId });
+  if (prior) {
+    assert.deepEqual((await children()).sort(), [...oldIds, legacyAdded.childId].sort());
+    assert.deepEqual(JSON.parse(JSON.stringify(taskSnapshot())), oldTasks);
+    migration.mark('explicit-add');
+    const removed = await membership({ action: 'remove', name: researcher.name });
+    assert.equal(removed.ok, true, JSON.stringify(removed));
+    assert.equal(removed.childId, legacyAdded.childId);
+    const saved = structuredClone(record());
+    await boundedCleanup();
+    await startFixture({ resume: true });
+    assert.deepEqual(record(), saved);
+    assert.deepEqual(legacyDefaults(), prior.defaults);
+    const calls = providerCalls.length, id = removed.childId;
+    const seq = (await ownSessionEvents(ctx, id, signal)).at(-1)?.seq ?? -1;
+    await ctx.subagents.sendMessage(rootHandle.agent, id, [{ type: 'text', text: 'Removed member after migration.' }], { signal });
+    await waitForTurn(id, seq);
+    assert.ok(!providerCalls.slice(calls).some(call => call.childId === id));
+    assert.equal((await rootTool('send_message', { agent: researcher.name, message: 'Removed logical name.' })).isError, true);
+    check('live model revocation blocks admission and a removed member stays fenced after a cold reload');
+    migration.mark('revocation');
+    const reviewer = prior.members.reviewer;
+    assert.equal(ctx.agents.get(reviewer), undefined);
+    const count = providerCalls.length;
+    await send(reviewer);
+    assert.ok(providerCalls.slice(count).some(call => call.childId === reviewer && call.model === 'reviewer-model'));
+    assert.deepEqual(JSON.parse(JSON.stringify(taskSnapshot())), oldTasks);
+    assert.equal(ctx.agentTeams.getTask(rootHandle.agent, prior.taskId).ownerId, reviewer);
+    check('the original reviewer resumes from cold history and retains the same native responsibility');
+    migration.mark('cold-resume');
+  }
+  await stopFixture();
+}
+
+try {
+  if (!migration) await runCurrentTeam();
+  else if (migration.seed) await runLegacyTeam();
+  else {
+    const researcher = member('researcher', 'researcher', ['team_task_get', 'multi_research_write']);
+    delete researcher.agent_preset;
+    await runLegacyTeam(researcher);
+  }
+  migration?.complete();
   assert.deepEqual(errors, []);
 } catch (error) { errors.push(describeNativeError(error)); }
 finally {
   try { await boundedCleanup(); } catch (error) { errors.push(describeNativeError(error)); }
-  const result = { sourceHead, runtime, platform: process.platform, passed: errors.length === 0, checks, errors, expectedErrors,
-    migrationCoverage: native.ToolStep
+  const result = { sourceHead, runtime,
+    ...(migration && { ...migration.failures, migration: migration.proof, isolationOwner: 'supervisor' }),
+    platform: process.platform, passed: errors.length === 0, checks, errors, expectedErrors,
+    migrationCoverage: migration
+      ? { status: migration.seed || errors.length ? 'not-verified' : 'passed' }
+      : native.ToolStep
       ? { status: 'not-verified', reason: 'No cross-version persisted seed was executed; the unchanged published rc.7 package does not admit this Host.' }
       : { status: legacyPlugin && errors.length === 0 ? 'passed' : 'not-verified' },
     legacyPlugin: legacyPlugin ?? null, approvalRequests, configurationCatalogs, providerCalls, observedToolSets: visible, observableBodies: bodies, nativeStarts: starts, accountEnvironmentInherited: false };

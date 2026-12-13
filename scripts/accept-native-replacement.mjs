@@ -1,3 +1,4 @@
+import { beginMigration, changedLegacyDefaults, migrationStep, seedTeam, verifyRestoredTeam, verifyRetiredTurn } from './native-migration.mjs';
 import { nativeRuntime, nativeAgentRows, setNativeRoutes } from './native-runtime.mjs';
 /** Official Web profile replacement with a local scripted provider and temporary data. */
 import assert from 'node:assert/strict';
@@ -16,6 +17,10 @@ const receipt = resolve(process.argv[4] ?? 'native-replacement.json');
 const sourceHead = process.argv[5] ?? 'working-tree';
 const legacyPlugin = process.argv[6] && resolve(process.argv[6]);
 const unchangedLegacyDefaults = process.argv[7] === 'unchanged';
+
+const migration = await beginMigration({ lab: process.env.DSH_REPLACEMENT_ACCEPT_LAB, runtime, legacyPlugin, sourceHead,
+  scenario: unchangedLegacyDefaults ? 'rc6-unchanged' : 'rc6-changed' });
+const activePlugin = migration?.seed ? legacyPlugin : plugin;
 
 // Profile boot resolves home paths and environment-backed providers during
 // import. Relaunch before importing runtime modules, with only laboratory
@@ -79,6 +84,7 @@ if (process.env.DSH_REPLACEMENT_ACCEPT_LAB === undefined) {
 const require = createRequire(join(runtime, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
 const native = await nativeRuntime(load);
+if (migration) assert.equal(Boolean(native.ToolStep), !migration.seed, 'unexpected host tool API');
 const [boot, { PROFILE_TEMPLATES }, { runProfile }, { createLaunchEnvironmentSnapshot },
   { defineTool }, { scopeOf }] = await Promise.all([
   load('dsh-app-boot'), load('dsh-official-bundles'), load('dsh/profile-boot'),
@@ -86,16 +92,18 @@ const [boot, { PROFILE_TEMPLATES }, { runProfile }, { createLaunchEnvironmentSna
 ]);
 const fromPlugin = path => import(pathToFileURL(join(plugin, path)).href);
 const [{ createReplacementStore, REPLACEMENT_OWNER }, { pollReplacement, ownSessionEvents },
-  { startReplacement, readReplacementRecord }] = await Promise.all([
+  { startReplacement, readReplacementRecord }] = migration?.seed
+  ? [{ REPLACEMENT_OWNER: 'dsh-native-current-team' }, {}, {}] // rc.6 predates the replacement API.
+  : await Promise.all([
   fromPlugin('src/replacement-store.js'), fromPlugin('src/replacement-native.js'), fromPlugin('src/member-replacement.js'),
 ]);
 const lab = process.env.DSH_REPLACEMENT_ACCEPT_LAB;
 assert.equal(process.env.DSH_HOME, join(lab, 'harness'));
 const workspace = join(lab, 'workspace');
 let profileDir, patchPath;
-const packageName = JSON.parse(await readFile(join(plugin, 'package.json'), 'utf8')).name;
-const ROOT = 'session-' + randomUUID();
-let OLD = 'session-' + randomUUID(), legacyStarting = false, simulateOldWrite = false, raceOnFreeze = false;
+const packageName = JSON.parse(await readFile(join(activePlugin, 'package.json'), 'utf8')).name;
+const ROOT = migration?.previous?.ROOT ?? 'session-' + randomUUID();
+let OLD = migration?.previous?.OLD ?? 'session-' + randomUUID(), legacyStarting = false, simulateOldWrite = false, raceOnFreeze = false;
 const route = { provider: 'isolated-provider', model: 'scripted-model', reasoningEffort: 'max' };
 const timeoutMs = 5000, signal = AbortSignal.timeout(60000);
 const checks = [], errors = [], expectedErrors = [], providerCalls = [], writes = [], originalWrites = [], stages = new Map(), commands = new Map(), faults = [];
@@ -139,7 +147,7 @@ async function* stream(request) {
   yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
   yield { type: 'finish', reason: { kind: 'stop' } };
 }
-async function startFixture(resumeRoot = false, legacy = false) {
+const startFixture = migrationStep(migration, 'setupError', async function (resumeRoot = false, legacy = false) {
   const selectedPlugin = legacy ? legacyPlugin : plugin;
   const nextProfileDir = join(lab, 'harness', 'profiles', legacy ? 'replacement-rc6' : 'replacement-acceptance');
   boot.initProfile(nextProfileDir, [...PROFILE_TEMPLATES.web.bundles, packageName]);
@@ -152,7 +160,7 @@ async function startFixture(resumeRoot = false, legacy = false) {
   const link = join(profileDir, 'node_modules', packageName);
   await rm(link, { force: true });
   await symlink(selectedPlugin, link, process.platform === 'win32' ? 'junction' : 'dir');
-  const template = JSON.parse(await readFile(join(plugin, 'examples/team-template.json'), 'utf8'));
+  const template = JSON.parse(await readFile(join(activePlugin, 'examples/team-template.json'), 'utf8'));
   for (const member of template.members) Object.assign(member, { provider: route.provider, model: route.model,
     reasoning_effort: route.reasoningEffort,
     native_tool_allowlist: ['team_task_get', 'team_task_update', 'send_message', 'replacement_probe_write'] });
@@ -233,12 +241,12 @@ async function startFixture(resumeRoot = false, legacy = false) {
     ? await ctx.agents.resume({ resumeSessionId: ROOT, agentOptions: route, setup })
     : await ctx.agents.create({ sessionId: ROOT, meta: { cwd: workspace }, agentOptions: route, setup });
   return selected;
-}
+});
 
-async function stopFixture() {
+const stopFixture = migrationStep(migration, 'cleanupError', async function () {
   if (rootHandle) { await rootHandle.agent.whenIdle(); await rootHandle.dispose(); rootHandle = undefined; }
   if (ctx) { const previous = ctx; ctx = undefined; await previous.fiber.dispose(); }
-}
+});
 
 async function invokeRootTool(name, args) {
   await rootHandle.agent.whenIdle();
@@ -279,36 +287,60 @@ async function assertNativeAddressing(childId, label) {
   check(`real native root send/list/task-owner addressing follows ${label}`, { childId });
 }
 
-try {
-  const template = await startFixture(false, Boolean(legacyPlugin));
+async function runReplacement() {
+  const prior = migration?.previous;
+  const template = prior ? prior.template : await startFixture(false, Boolean(legacyPlugin));
   if (legacyPlugin) {
-    legacyStarting = true;
-    const launch = await ctx.commands.execute(rootHandle.agent, '/dsh-team launch', [], signal);
-    assert.equal(launch.result.kind, 'success', launch.result.text);
-    const original = JSON.parse(launch.result.text);
-    OLD = original.members.find(member => member.name === 'implementer').id;
-    legacyStarting = false;
-    assert.equal(Object.hasOwn(profileRecords.get(), ROOT), false, 'old release did not retain a root binding');
-    const changed = structuredClone(template); changed.members[0].persona_prompt += '\nFUTURE DEFAULT ONLY';
-    const row = ctx.settings.describe({ redactSecrets: true }).find(row => row.ns === REPLACEMENT_OWNER);
-    if (!unchangedLegacyDefaults) await ctx.settings.update(REPLACEMENT_OWNER, { template: changed }, row.revision);
-    await stopFixture(); await startFixture(true);
+    const changed = changedLegacyDefaults(template);
+    if (!prior) {
+      legacyStarting = true;
+      const launch = await ctx.commands.execute(rootHandle.agent, '/dsh-team launch', [], signal);
+      assert.equal(launch.result.kind, 'success', launch.result.text);
+      const original = JSON.parse(launch.result.text);
+      OLD = original.members.find(member => member.name === 'implementer').id;
+      legacyStarting = false;
+      assert.equal(Object.hasOwn(profileRecords.get(), ROOT), false, 'old release did not retain a root binding');
+      const row = ctx.settings.describe({ redactSecrets: true }).find(row => row.ns === REPLACEMENT_OWNER);
+      if (!unchangedLegacyDefaults) await ctx.settings.update(REPLACEMENT_OWNER, { template: changed }, row.revision);
+      if (migration?.seed) {
+        check('published rc.6 launched on the old host and persisted the chosen defaults');
+        const seed = await seedTeam(ctx, rootHandle.agent, original, signal);
+        const defaults = structuredClone(profileTemplate.get());
+        await stopFixture();
+        await migration.save({ ...seed, OLD, template, defaults });
+        check('the original reviewer owns a native task before host shutdown');
+        migration.mark('legacy-launch', 'owned-task');
+        return;
+      }
+      await stopFixture();
+    } else {
+      profileDir = join(lab, 'harness', 'profiles', 'replacement-rc6');
+      patchPath = join(profileDir, 'cordis.patch.yml');
+    }
+    await startFixture(true);
+    if (prior) {
+      const children = (await ctx.subagents.listDescendants(ROOT, signal)).filter(row => row.depth === 1).map(row => row.id);
+      verifyRestoredTeam(prior, { root: rootHandle.agent.session.id, children, tasks: ctx.agentTeams.listTasks(rootHandle.agent) });
+      assert.deepEqual(JSON.parse(JSON.stringify(profileTemplate.get())), prior.defaults);
+      migration.mark('identity', 'task-owner');
+    }
     const before = providerCalls.length;
     if (unchangedLegacyDefaults) {
       const planned = await ctx.commands.execute(rootHandle.agent, '/dsh-team plan', [], signal);
       assert.equal(planned.result.kind, 'success', planned.result.text);
     } else {
-    const attempt = await invokeReplacement({ action: 'replace', role: 'implementer', expectedOldChildId: OLD, ...route,
-      personaPrompt: 'New explicit persona.', prompt: 'Continue.', tools: ['team_task_get', 'team_task_update', 'send_message', 'replacement_probe_write'], progressFacts: 'Original team retained.' });
-    assert.equal(attempt.code, 'REPLACEMENT_ORIGINAL_TEMPLATE_REQUIRED');
-    const rejected = await invokeReplacement({ action: 'adopt', template: changed });
-    assert.equal(rejected.code, 'REPLACEMENT_ORIGINAL_TEMPLATE_REQUIRED');
-    const adopted = await invokeReplacement({ action: 'adopt', template });
-    assert.equal(adopted.ok, true, JSON.stringify(adopted));
+      const attempt = await invokeReplacement({ action: 'replace', role: 'implementer', expectedOldChildId: OLD, ...route,
+        personaPrompt: 'New explicit persona.', prompt: 'Continue.', tools: ['team_task_get', 'team_task_update', 'send_message', 'replacement_probe_write'], progressFacts: 'Original team retained.' });
+      assert.equal(attempt.code, 'REPLACEMENT_ORIGINAL_TEMPLATE_REQUIRED');
+      const rejected = await invokeReplacement({ action: 'adopt', template: changed });
+      assert.equal(rejected.code, 'REPLACEMENT_ORIGINAL_TEMPLATE_REQUIRED');
+      const adopted = await invokeReplacement({ action: 'adopt', template });
+      assert.equal(adopted.ok, true, JSON.stringify(adopted));
     }
     const retained = JSON.parse(createReplacementStore(ctx.settings, ROOT).read().value.baseBinding);
     assert.equal(retained.template.members[0].persona_prompt, template.members[0].persona_prompt);
     assert.equal(providerCalls.length, before, 'bootstrap neither resumes a member nor invokes its model');
+    migration?.mark('defaults');
     check(unchangedLegacyDefaults ? 'an actual rc.6 team automatically bootstraps an unchanged original binding before managed Presets'
       : 'an actual rc.6 team with changed defaults adopts its original template only after authenticating native launch history and child headers');
   }
@@ -336,7 +368,6 @@ try {
   await ctx.agentTeams.updateTask(rootHandle.agent, { taskId, expectedRevision: task.revision,
     action: 'reassign', owner: OLD }, signal);
   const beforeTask = ctx.agentTeams.getTask(rootHandle.agent, taskId);
-  let oldCalls = providerCalls.filter(call => call.childId === OLD).length;
   assert.equal(ctx.agents.get(OLD), undefined, 'exercise a genuinely cold settled native member');
   check('a real native old member has a durable unfinished task and is naturally cold after settlement');
 
@@ -352,7 +383,17 @@ try {
   assert.equal(ctx.agentTeams.getTask(rootHandle.agent, taskId).ownerId, OLD);
   assert.equal(originalWrites.length, 1, 'the old native turn really produced a non-task side effect before freeze');
   assert.equal((await invokeReplacement({ action: 'cancel', operationId: frozenRace.id })).cancelled, true);
-  oldCalls = providerCalls.filter(call => call.childId === OLD).length;
+  const oldCalls = providerCalls.filter(call => call.childId === OLD).length;
+  const oldWrites = originalWrites.length;
+  const assertRetired = () => {
+    assert.equal(providerCalls.filter(call => call.childId === OLD).length, oldCalls);
+    assert.equal(originalWrites.length, oldWrites);
+  };
+  const probeRetired = async text => {
+    await verifyRetiredTurn({ ctx, root: rootHandle.agent, childId: OLD, text, signal, timeoutMs,
+      ownSessionEvents, pollReplacement });
+    assertRetired();
+  };
   replacementRequest.progressFacts += ' Reconciled the observable old pre-freeze file write; the previous frozen plan was explicitly cancelled.';
   check('a completed cold old turn between observation and frozen CAS keeps the plan frozen and creates no candidate or owner transfer');
   const firstAttempt = await invokeReplacement(replacementRequest);
@@ -371,12 +412,12 @@ try {
   assert.ok(afterTask.description.startsWith(beforeTask.description));
   assert.ok(writes.length > 0 && writes.every(write => ['activating', 'active'].includes(write.phase)));
   assert.equal(await readFile(join(workspace, 'replacement-result.txt'), 'utf8'), 'Actual candidate business work.\n');
+  migration?.mark('replacement');
   check('the native root tool completes Standby, real owner CAS, candidate continuation and a JSONL task-write proof', { result });
   check('business tool bodies run only after activation while task identity, dependency, progress and write scopes survive', { writes });
-  await ctx.subagents.sendMessage(rootHandle.agent, OLD, [{ type: 'text', text: 'This retired member must not execute.' }], { signal });
-  await pollReplacement(signal, timeoutMs, async () => ctx.agents.get(OLD) === undefined ? true : undefined, 'RETIRED_RESUME_NOT_SETTLED');
-  assert.equal(providerCalls.filter(call => call.childId === OLD).length, oldCalls);
+  await probeRetired('This retired member must not execute.');
   assert.equal(errors.length, 0, JSON.stringify(errors));
+  migration?.mark('revocation');
   check('a real cold continuation of the retired member reaches no provider or business tool and produces no Agent exception');
   await pollReplacement(signal, timeoutMs, async () => ctx.agents.get(result.newChildId) === undefined ? true : undefined, 'FIRST_ACTIVE_NOT_SETTLED');
   await assertNativeAddressing(result.newChildId, 'the first replacement');
@@ -437,10 +478,7 @@ try {
   assert.deepEqual(createReplacementStore(ctx.settings, ROOT).read().value, savedRecord);
   const resumedInspect = await invokeReplacement({ action: 'inspect' });
   assert.equal(resumedInspect.roles.find(role => role.role === 'implementer').currentChildId, activeId);
-  const coldOldCalls = providerCalls.filter(call => call.childId === OLD).length;
-  await ctx.subagents.sendMessage(rootHandle.agent, OLD, [{ type: 'text', text: 'Retired after complete reload.' }], { signal });
-  await pollReplacement(signal, timeoutMs, async () => ctx.agents.get(OLD) === undefined ? true : undefined, 'RELOADED_OLD_NOT_SETTLED');
-  assert.equal(providerCalls.filter(call => call.childId === OLD).length, coldOldCalls);
+  await probeRetired('Retired after complete reload.');
   const activeCalls = providerCalls.filter(call => call.childId === activeId).length;
   stages.delete(activeId + ':work');
   await ctx.subagents.sendMessage(rootHandle.agent, activeId, [{ type: 'text', text: 'Continue after complete reload.' }], { signal });
@@ -450,18 +488,29 @@ try {
   assert.equal(errors.length, 0, JSON.stringify(errors));
   check('fresh Loader/profile/JSONL reload mounts the original and candidate Presets before continuation, retains the current mapping, blocks old and permits new');
   await assertNativeAddressing(activeId, 'the retained replacement after full reload');
+  assertRetired();
+  if (prior) {
+    assert.equal(ctx.agentTeams.getTask(rootHandle.agent, prior.taskId).ownerId, prior.members.reviewer);
+    migration.mark('cold-resume');
+  }
+}
 
+try {
+  await runReplacement();
+  migration?.complete();
 } catch (error) {
   checks.push({ name: 'native replacement failure', passed: false, error: describeNativeError(error), errors });
 } finally {
   await stopFixture().catch(error => { errors.push(describeNativeError(error)); });
 }
 const hashes = {};
-for (const name of ['current-entry.js', 'src/team-addressing.js', 'role-control.js', 'src/launcher-current.js', 'src/launcher-driver.js', 'src/launcher-replace.js', 'src/member-replacement.js',
+for (const name of migration?.seed ? ['current-entry.js'] : ['current-entry.js', 'src/team-addressing.js', 'role-control.js', 'src/launcher-current.js', 'src/launcher-driver.js', 'src/launcher-replace.js', 'src/member-replacement.js',
   'src/replacement-native.js', 'src/replacement-store.js', 'launcher-role.js', 'src/team-replace.js']) {
-  hashes[name] = createHash('sha256').update(await readFile(join(plugin, name))).digest('hex');
+  hashes[name] = createHash('sha256').update(await readFile(join(activePlugin, name))).digest('hex');
 }
-const result = { sourceHead, runtime, isolatedDataRemoved: false, passed: checks.length > 0 && checks.every(check => check.passed) && errors.length === 0,
+const result = { sourceHead, runtime,
+  ...(migration ? { ...migration.failures, migration: migration.proof, isolationOwner: 'supervisor' } : { isolatedDataRemoved: false }),
+  passed: checks.length > 0 && checks.every(check => check.passed) && errors.length === 0,
   profile: { bundles: [...PROFILE_TEMPLATES.web.bundles, packageName], standard: 'official-unmodified-web',
     accountCredentialsInherited: false, scriptedModel: true },
   hashes, checks, errors, expectedErrors, providerCalls, writes, originalWrites, faults, nativeStarts };

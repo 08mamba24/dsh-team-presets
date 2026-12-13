@@ -74,7 +74,7 @@ the plugin. An unknown archive is `needs-review`: the monitor does not change
 With an already reviewed archive, the native CLI installs the exact TGZ, and
 version-appropriate native suites from the monitor checkout exercise the
 CLI-installed TGZ. The rc.5 control runs all eight suites. rc.1 runs six core
-suites and records the legacy-migration gap described below. Both
+suites and the cross-Host migration scenarios described below. Both
 the harness and receipt digests are recorded. This lets a harness defect be
 corrected without changing an immutable release artifact. The suites cover
 role admission, settings persistence, logical addressing, native/PTC role-tool
@@ -116,33 +116,66 @@ error codes. Admission-pending results still need the complete API contract,
 artifact identities and cleanup; an unpublished official artifact has a separate
 pending result without implying execution.
 
-## Legacy migration boundary
+## Cross-Host migration
 
-The current rc.1 adaptation does not execute a real cross-version persisted seed.
-Old rc.6/rc.7 plugin packages are pinned to the old Host and use removed APIs;
-starting them directly inside rc.1 is not a valid migration fixture. The
-`legacy-changed` and `legacy-unchanged` suites therefore run only on the reviewed
-rc.5 controls. The rc.1 multi-role script still runs current-package Team creation,
-member operations and same-version cold restore, and explicitly records that its
-old-package seed portion was not executed.
+Each rc.1 Desktop observation with an available installer shares a disposable
+runner with its matching rc.5 control. The pair uses the same plugin identity,
+platform and entrypoint. Only the rc.5 installer bytes are reused through a
+job-local path under `RUNNER_TEMP`. Each use checks the frozen SHA256. The
+control and observation execute as separate steps with independent results.
+The rc.1 step still runs when the control fails. Other versions and unpaired
+controls keep their own jobs.
 
-A successful rc.1 core run carries `nativeChecksPassed: true` and
-`migrationCoverage: { status: "not-verified", suites: ["legacy-changed",
-"legacy-unchanged"], reason: "..." }`. Its overall status remains `needs-review`;
-it cannot become `verified` or close the version Issue. An old package failing
-before it can create its seed is infrastructure/fixture evidence, not a candidate
-product failure. The reporter rejects a receipt that omits this boundary or claims
-that the excluded migration suites passed.
+The monitor runs three independent upgrade scenarios on each supported platform.
 
-The next migration acceptance must create durable settings and JSONL histories
-with the reviewed rc.5 runtime and old package, close that runtime cleanly, then
-upgrade the same isolated data to rc.1/current package and verify identity,
-responsibility, changed/unchanged defaults, permission revocation and continuation.
-No hand-authored replacement seed can stand in for that before/after execution.
-It should reuse the already downloaded rc.5 control artifact on each runner,
-without a second platform-baseline download. Completing that evidence is separate
-from this adaptation PR's independent review; neither merges nor these checks
-constitute release or daily-install authorization.
+| Scenario | rc.5 seed plugin | rc.1 upgrade |
+| --- | --- | --- |
+| `rc6-changed` | 0.5.0-rc.6 | Replacement with changed defaults |
+| `rc6-unchanged` | 0.5.0-rc.6 | Replacement with unchanged defaults |
+| `rc7-multi-role` | 0.5.0-rc.7 | Multi-role Team and explicit member addition |
+
+For each scenario, the reviewed rc.5 executable starts the old package and
+creates settings and nonempty root and member histories in an isolated profile.
+After clean exit, the supervisor verifies the saved records before launching the
+official rc.1 executable against the same data with the installed plugin for this
+entrypoint. The checks cover identity, task ownership, default policy, permission
+revocation and cold continuation. Fixture failures, missing receipts, invalid
+host identities and failed cleanup are infrastructure errors. A source-bound
+business assertion from the upgrade can establish a migration failure only with
+the corresponding seed proof, both Host identities, a bound upgrade receipt
+and the native failure proof. A missing seed or wrong executable keeps the
+result at `infrastructure-error`.
+
+The reporter validates `migrationCoverage` against both installer, executable
+and app.asar identities and the installed TGZ. Each scenario records the old
+package digest, data and handoff digests, counts, harness and both phase receipt
+digests. Each Host must supply separate core suite receipts. Neither migration
+phase may reuse a suite or classification receipt from either Host in the pair,
+including the rc.5 legacy probes. Identical addressing or classification
+results on different Hosts are valid. The rc.6 scenarios use the replacement
+harness and rc.7 uses the multi-role harness. Their digests must also match
+the corresponding scripts recorded by the control. These rules apply to both
+successful upgrades and assertion failures.
+
+The reporter checks the entire version matrix, including cached observations,
+before writing results and again before closing an Issue. Data, handoff, seed
+and upgrade digests must be unique across scenarios, platforms and plugin
+builds. A collision invalidates both migration results. Ordinary suite,
+classification and npm interface receipts can repeat across jobs. Borrowing
+one invalidates only the migration that used it, preserving the original
+check's verdict. These conflicts are receipt infrastructure errors.
+
+The seed installer, executable and archive must match the
+separate rc.5 control for the same entrypoint and platform. The control and the
+upgrade must also use identical TGZ bytes. The reporter checks those identities
+when collecting results and again before closing an Issue.
+
+The two rc.6 upgrades also supply the `legacy-changed` and
+`legacy-unchanged` suite receipts for existing summary readers. Both summaries
+must agree. Older six-suite rc.1 records with explicit `not-verified` migration
+coverage remain pending. Missing or inconsistent evidence cannot close the
+version Issue. A successful source checkout retains `needs-review` even after
+full migration coverage.
 
 ## Results and ownership
 
@@ -160,7 +193,9 @@ reported as compatible. Observation failures use a separate monitor-health Issue
 The report distinguishes `verified`, `needs-review`, `incompatible`, and
 `infrastructure-error`. A rejected unknown archive is not an API failure.
 
-Actions artifacts preserve platform receipts and bounded logs for 90 days. The
+Actions artifacts preserve structured Desktop results for 90 days. Raw Desktop
+logs, profiles, migration handoffs and session histories stay off the artifact
+upload list. The
 version Issue retains the version, source commit, plugin identity, installer and
 archive digests and run links without expiry. Artifact expiry does not erase
 those compatibility facts. For a release, archive the detailed evidence beside
@@ -199,12 +234,11 @@ unit tests; compatibility/feature pushes automatically append their exact pushed
 SHA as the candidate, exercise planning/platform/npm jobs, and upload report
 previews. Do not dispatch the same candidate again after such a push. The schedule becomes active after the workflow is merged into main.
 
-A push whose ref exactly matches `refs/heads/compat/dsh-v<version>` selects only
-that upstream release, plus the rc.5 regression controls. For example,
-`compat/dsh-v0.3.0-rc.1` does not expand the candidate matrix over historical
-releases. An explicit manual `tag` takes precedence; schedules still discover
-all applicable releases. Malformed versions under that branch prefix fail
-planning rather than silently expanding the scope.
+A push whose ref exactly matches `refs/heads/compat/dsh-v<version>` or
+`refs/heads/compat/migration/dsh-v0.3.0-rc.1` selects only that upstream release
+and its rc.5 regression controls. The migration branch accepts only rc.1.
+Malformed versions and unsupported migration targets fail planning. An explicit
+manual `tag` takes precedence. Schedules still discover all applicable releases.
 
 
 ## Report contract for a local maintenance reader
