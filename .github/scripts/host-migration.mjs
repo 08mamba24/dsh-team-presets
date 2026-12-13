@@ -120,6 +120,7 @@ export function migrationConflicts(state, targets) {
   }
   // The top-level published observations are aliases in v2.
   for (const entry of Object.values(state.entrypoints ?? [state])) {
+    claim(entry?.npm?.receiptSha256);
     for (const target of targets) {
       const observations = entry?.observations, result = observations?.[target];
       const coverage = result?.migrationCoverage;

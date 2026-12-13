@@ -397,7 +397,7 @@ const testFeedReader = async target => parseFeed(feed.replaceAll('mac-arm64', ta
 function npmPassed(c) {
   const pluginSha256 = c.plugin.sha256 ?? fixtureDigest(c.plugin.commit);
   return { ...c, status: 'needs-review', stage: 'complete', interfaceChecksPassed: true,
-    pluginSha256, dependencyDigest: hash, receiptSha256: hash, harnessSha256: hash,
+    pluginSha256, dependencyDigest: hash, receiptSha256: fixtureDigest('npm/' + c.fingerprint), harnessSha256: hash,
     isolatedDataRemoved: true, outcome: { code: 0, signal: null, timedOut: false },
     interfaceProbe: { passed: true, stage: 'complete', sourceHead: 'tgz-sha256:' + pluginSha256,
       hostVersion: c.version, errors: [], checks: ['plugin-entries', 'role-tool-catalog', 'native-member-list']
@@ -882,6 +882,8 @@ test('only verified migrations on published and current can close rc.1, even whe
   const originalSeed = saved.seedReceiptSha256;
   saved.seedReceiptSha256 = state.observations['mac-arm64'].migrationCoverage.scenarios[0].dataSha256;
   assert.equal(await issueState(), 'open', 'reused migration evidence cannot close a cached Issue');
+  saved.seedReceiptSha256 = state.entrypoints.candidate.npm.receiptSha256;
+  assert.equal(await issueState(), 'open', 'a cached npm receipt cannot prove a migration');
   saved.seedReceiptSha256 = originalSeed;
   for (const lane of ['published', 'current']) {
     const observation = state.entrypoints[lane].observations['win-x64'];
@@ -964,6 +966,35 @@ test('the reporter checks every migration digest across platforms, including cac
     assert.equal(rows['win-x64'].failureProof, undefined);
     assert.equal(rows['mac-arm64'].status, 'infrastructure-error', key);
     assert.equal(rows['mac-arm64'].candidateChecksPassed, undefined);
+  }
+});
+
+test('borrowing a passing or failing npm receipt invalidates only the migration', async () => {
+  const plan = await migrationPlan();
+  const desktop = await Promise.all(plan.cases.map(migrated));
+  const npm = plan.npmCases.map(npmPassed);
+  const published = npm.find(r => r.entrypoint === 'published');
+  Object.assign(published, { status: 'incompatible', stage: 'product', outcome: { code: 1 },
+    interfaceProbe: { ...published.interfaceProbe, passed: false, errors: [
+      { name: 'TeamError', code: 'TEAM_TOOL_CATALOG_UNAVAILABLE', message: 'Missing catalog' }] } });
+  delete published.interfaceChecksPassed;
+  for (const lender of npm) for (const field of ['seedReceiptSha256', 'upgradeReceiptSha256']) {
+    const run = structuredClone(plan), raw = structuredClone([...desktop, ...npm]);
+    const borrower = raw.find(r => r.entrypoint === 'candidate' && r.target === 'mac-arm64' && !r.control);
+    borrower.migrationCoverage.scenarios[2][field] = lender.receiptSha256;
+    applyPlanResults(run, raw, 'preview');
+    const entries = run.states['0.3.0-rc.1'].entrypoints;
+    const result = entries.candidate.observations['mac-arm64'];
+    assert.equal(result.status, 'infrastructure-error', lender.entrypoint + '/' + field);
+    assert.equal(result.stage, 'receipt');
+    assert.equal(result.candidateChecksPassed, undefined);
+    assert.equal(result.migrationCoverage, undefined);
+    assert.equal(entries.candidate.observations['win-x64'].candidateChecksPassed, true);
+    for (const probe of npm) {
+      const saved = entries[probe.entrypoint].npm;
+      assert.equal(saved.status, probe.status);
+      assert.deepEqual(saved.interfaceProbe, probe.interfaceProbe);
+    }
   }
 });
 
