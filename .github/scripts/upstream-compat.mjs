@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MIGRATION_SCENARIOS, isVerifiedMigration, isMigrationFailure } from './host-migration.mjs';
+import { MIGRATION_SCENARIOS, isVerifiedMigration, isMigrationFailure, migrationConflicts } from './host-migration.mjs';
 import { REVIEWED_INSTALLERS, LEGACY_MIGRATION_SUITES, legacyMigrationSuites, contractExportsFor, NPM_CHECKS, suitesFor, migrationCoverageFor, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
 
 export const UPSTREAM = 'deepseek-ai/deepseek-harness';
@@ -365,7 +365,8 @@ export async function publishVersion(api, repo, state, issues) {
   const currentReady = !state.entrypoints || interfacesFor(state.entrypoints.current, 'current')
     && TARGETS.every(t => sourceChecksFor(state.entrypoints.current, t) && sourceChecksFor(state.entrypoints.current, t, true)
       && matchesSeedControl(state.entrypoints.current.observations[t], state.entrypoints.current.controls[t]));
-  const closed = npmReady && currentReady && state.expected?.version === state.version && TARGETS.every(t =>
+  const closed = npmReady && currentReady && migrationConflicts(state, TARGETS).size === 0
+    && state.expected?.version === state.version && TARGETS.every(t =>
     verifiedFor(state.observations[t], state.expected, t) && verifiedFor(state.controls?.[t], state.expected, t, true)
       && matchesSeedControl(state.observations[t], state.controls[t]));
   let issue = matches[0];
@@ -577,9 +578,14 @@ export function normalizeNpmResult(c, raw) {
   return raw;
 }
 
+function reportIdentity(c, runUrl) {
+  return { commit: c.commit, source: c.source, plugin: c.plugin, artifact: c.artifact,
+    validation: c.validation, entrypoint: c.entrypoint, probe: c.probe, runUrl };
+}
+
 /** Merge only the planned identity into its own report lane. */
 export function applyPlanResults(plan, raw, runUrl) {
-  const touched = new Set(), results = [];
+  const touched = new Set();
   const cases = [...plan.cases, ...(plan.npmCases ?? [])];
   const normalized = new Map(cases.map(c => {
     const matches = raw.filter(r => r.fingerprint === c.fingerprint);
@@ -592,9 +598,8 @@ export function applyPlanResults(plan, raw, runUrl) {
       const control = plan.states[c.version].entrypoints[c.entrypoint].expected.controls[c.target];
       if (!matchesSeedControl(result, normalized.get(control))) result = invalidResult(c, 'Migration evidence conflicts with rc.5 control');
     }
-    Object.assign(result, { commit: c.commit, source: c.source, plugin: c.plugin, artifact: c.artifact,
-      validation: c.validation, entrypoint: c.entrypoint, probe: c.probe, runUrl });
-    results.push(result);
+    Object.assign(result, reportIdentity(c, runUrl));
+    normalized.set(c.fingerprint, result);
     if (c.control) {
       for (const [version, state] of Object.entries(plan.states)) {
         const entry = state.entrypoints[c.entrypoint];
@@ -608,8 +613,17 @@ export function applyPlanResults(plan, raw, runUrl) {
       touched.add(c.version);
     }
   }
-  for (const state of Object.values(plan.states)) syncPublished(state);
-  return { touched: [...touched], results };
+  for (const state of Object.values(plan.states)) {
+    for (const { observations, target } of migrationConflicts(state, TARGETS)) {
+      const row = observations[target];
+      const invalid = invalidResult(row, 'Migration evidence reused across independent results');
+      observations[target] = Object.assign(invalid, reportIdentity(row, runUrl));
+      normalized.set(row.fingerprint, invalid);
+      touched.add(state.version);
+    }
+    syncPublished(state);
+  }
+  return { touched: [...touched], results: [...normalized.values()] };
 }
 
 async function main() {
