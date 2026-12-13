@@ -18,6 +18,7 @@ export const LEGACY_SHA256 = { 'rc6-changed': rc6, 'rc6-unchanged': rc6,
   'rc7-multi-role': 'e87677e91b24ac51505b22c64e81674f12c9c460452ad2e3c084db0d2c97ba16' };
 const minChecks = name => name === 'rc7-multi-role' ? 6 : 14;
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const migrationDigests = ['dataSha256', 'recordSha256', 'seedReceiptSha256', 'upgradeReceiptSha256'];
 const archives = target => target === 'mac-arm64' ? REVIEWED_HOSTS.darwin
   : target === 'win-x64' ? REVIEWED_HOSTS.win32 : undefined;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -72,7 +73,7 @@ function migrationEvidence(c, result, control) {
     const harness = harnesses[name === 'rc7-multi-role' ? 1 : 0];
     if (scenario?.legacySha256 !== LEGACY_SHA256[name] || scenario.settingsCount !== 1
       || scenario.sessionCount !== 3 || scenario.harnessSha256 !== harness) return false;
-    for (const key of ['dataSha256', 'recordSha256', 'seedReceiptSha256', 'upgradeReceiptSha256']) {
+    for (const key of migrationDigests) {
       if (!digest(scenario[key]) || seen.has(scenario[key])) return false;
       seen.add(scenario[key]);
     }
@@ -100,6 +101,45 @@ export function isMigrationFailure(proof, result, control) {
   if (diagnostic !== undefined && (diagnostic?.phase !== c.phase || diagnostic.scenario !== c.scenario
     || diagnostic.step !== 'validate' || diagnostic.exitCode !== 1 || diagnostic.timedOut !== false)) return false;
   return verify(proof.suite, c);
+}
+
+// Scan the effective version matrix, including cached observations. A digest
+// shared by migrations implicates both. Ordinary receipts may repeat, but a
+// migration cannot borrow one. No result takes precedence by arrival order.
+export function migrationConflicts(state, targets) {
+  const owners = new Map(), conflicts = new Set();
+  if (state.version !== CURRENT) return conflicts;
+  function claim(hash, migration) {
+    if (!digest(hash)) return;
+    if (!owners.has(hash)) owners.set(hash, migration);
+    else {
+      const first = owners.get(hash);
+      if (first) conflicts.add(first);
+      if (migration) conflicts.add(migration);
+    }
+  }
+  // The top-level published observations are aliases in v2.
+  for (const entry of Object.values(state.entrypoints ?? [state])) {
+    for (const target of targets) {
+      const observations = entry?.observations, result = observations?.[target];
+      const coverage = result?.migrationCoverage;
+      const failed = result?.status === 'incompatible' && MIGRATION_SCENARIOS.includes(result.failureProof?.suite);
+      for (const row of [entry?.controls?.[target], result]) {
+        if (!row) continue;
+        for (const suite of Array.isArray(row.suites) ? row.suites : []) {
+          if (row === result && LEGACY_MIGRATION_SUITES.includes(suite?.name)) continue;
+          claim(suite?.receiptSha256);
+        }
+        for (const check of Array.isArray(row.classificationChecks) ? row.classificationChecks : []) claim(check?.receiptSha256);
+        if (row !== result || !failed) claim(row.failureProof?.receiptSha256);
+      }
+      const scenarios = failed ? [result.failureProof.migration]
+        : coverage?.status === 'verified' && Array.isArray(coverage.scenarios) ? coverage.scenarios : [];
+      const owner = { observations, target };
+      for (const scenario of scenarios) for (const key of migrationDigests) claim(scenario?.[key], owner);
+    }
+  }
+  return conflicts;
 }
 
 // mkdir is the exclusive claim. Never clean a pathname based on an earlier
