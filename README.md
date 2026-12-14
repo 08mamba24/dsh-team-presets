@@ -2,27 +2,27 @@
 
 Create a team of 1-8 named members in the current DeepSeek Harness root session — the bundled example ships an implementer and a reviewer — each with its own model route, persistent role prompt, and work tool list, optionally seeded from built-in or custom role templates.
 
-**Current prerelease: [0.6.0-rc.1](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.1)** (independently reviewed and verified on macOS and Windows). Installation provides the profile-wide `dsh-team-configure` skill: configure each role's provider, model, effort, prompts and tool list in an Agent conversation without editing YAML. Effort defaults to `max` and is validated by the configured native adapter. This update has no paid model execution; historical rc.2 macOS low-effort evidence does not establish arbitrary-model execution for this version. See [acceptance and limits](docs/ACCEPTANCE.md).
+**Team [0.6.0-rc.2](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.2) prerelease.** The profile-wide `dsh-team-configure` skill lets you configure each member’s provider, model, effort, prompts and tools in an Agent conversation without editing YAML. Effort defaults to `max` and is validated by the configured native adapter. See [acceptance and limits](docs/ACCEPTANCE.md) for test coverage and the limits of earlier live-model results.
 
 [中文安装与使用说明](README.zh-CN.md)
 
-**Harness 0.3.0-rc.1 source adaptation.** This source tree includes the new tool-registry and live model-authorization contracts while retaining the reviewed 0.2.2 hosts. The existing `0.6.0-rc.1` release asset has not changed and does not contain this adaptation. Use the exact source/package receipts in [Host compatibility](docs/HOST-COMPATIBILITY.md) and [acceptance](docs/ACCEPTANCE.md); a passing candidate does not establish compatibility of the published package. No new release or marketplace update is performed by the compatibility workflow.
+**For Harness 0.3.0-rc.1, use Team 0.6.0-rc.2.** It supports the new tool registry and live model authorization on macOS arm64 and Windows x64 and retains support for Harness 0.2.2-rc.5. The earlier Team `0.6.0-rc.1` download lacks these changes. Check the [exact Host builds](docs/HOST-COMPATIBILITY.md) before installing.
 
 **Multi-role candidate.** Default teams now configure 1-8 independent members: edit an existing name, add a new member with explicit provider/model/effort, or remove one, all through the same inspect→preview→apply revision+fingerprint gate and native approval. Six built-in role templates (architect, implementer, reviewer, tester, researcher, designer) carry duty prompts and tool suggestions; custom templates persist with the default template and are replaced as a whole table under the same CAS. Future-default seed tasks follow the same whole-table rule through `seedTasks`: to remove a member who is still a seed owner, reassign or clear that ownership in the same saved change (omitted `owner` clears it, `seedTasks: []` means no seeds); without explicit adjustment the save is refused and no seed is silently deleted. Already-launched teams' real tasks are unaffected and stay on native task tools and replacement. A template ID is not a member identity — several members may share one template while keeping separate models, prompts and tool lists. Templates never contain provider/model and grant no authorization. Saved members and explicit tool lists stay exact; only a brand-new built-in-template member without a provided tool list receives suggestions intersected with the current root catalog, shown in preview. Role-less legacy templates keep their fingerprints byte-for-byte and rc.7 teams remain readable. The native scripted-provider acceptance covers installed factory configuration, one- and four-member launches, explicit membership changes and rc.7 migration. Match each candidate TGZ to its exact platform receipts in [acceptance and limits](docs/ACCEPTANCE.md); a draft PR is not a release.
 
-The published Windows x64 package targets the reviewed Harness 0.2.2-rc.5 archive and the current-session `/dsh-team` entry. The source adaptation additionally pins the official 0.3.0-rc.1 archives on both platforms; consult the exact candidate's receipts before installation. See [Windows installation and CI scope](docs/WINDOWS.md). The historical file-bound entries remain macOS-only.
+On Windows x64, use `/dsh-team` in the current session. See [Windows installation and CI scope](docs/WINDOWS.md). The historical file-bound entries remain macOS-only.
 
 ## Install and launch
 
-Download the complete TGZ and its SHA256 file from the [0.6.0-rc.1 release](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.1). To build from this package directory instead:
+Download the TGZ, SHA256 checksum and acceptance summary from the [0.6.0-rc.2 release](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.2). Verify the checksum before installing. To build from source, run the following in the package directory.
 
 ```sh
 npm pack
 ```
 
-Install `dsh-subagent-live-rc2-local-0.6.0-rc.1.tgz` through the native plugin manager. Building does not update the installed copy. Installation registers the current-session command, configuration tool and skill for roots in that profile; no per-project skill copy, Session ID or offline binding step is needed. Existing bound installations need a migration that preserves their original component and role Presets; do not replace one blindly with the generic package. The old rc.2-only 0.5.0-rc.1 sidecar is not an installation target for Harness rc.5.
+Install `dsh-subagent-live-rc2-local-0.6.0-rc.2.tgz` through the native plugin manager. Building the package leaves the installed copy unchanged. Installation registers the current-session command, configuration tool and skill for roots in that profile. No per-project skill copy, Session ID or offline binding step is needed. For an existing bound installation, plan a migration that preserves the original component and role Presets before replacing the package. The historical 0.5.0-rc.1 sidecar targets Harness 0.2.2-rc.2 only.
 
-The [historical v0.5.0-rc.2 prerelease](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.5.0-rc.2) retains its frozen, live-tested low-effort bytes. It does not contain the max-default change. The current prerelease includes the exact reviewed TGZ, its SHA256 file and a public acceptance summary.
+The [historical v0.5.0-rc.2 prerelease](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.5.0-rc.2) retains the low-effort configuration used in its live test. The `rc2-local` part of the package name is historical.
 
 ## Configure the team in a conversation
 

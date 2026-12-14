@@ -1,10 +1,10 @@
 # Windows 安装与验收
 
-`0.6.0-rc.1` 候选支持 1–8 个独立成员、六种内置职责模板和自定义模板，同一职责模板可用于多个成员。每个成员有独立模型、提示词、工具集、Preset 和 Session，并保留 rc.7 的 Standby 替换及持久退役。目标宿主为官方 **DeepSeek Harness 0.2.2-rc.5 Windows x64**；effort 默认 `max`。macOS 既有支持继续保留，本次没有新增 Ubuntu 支持。当前候选的安装验收以对应提交的 Actions 回执为准，历史 rc.7 结果不替代它。
+Team `0.6.0-rc.2` 面向官方 **DeepSeek Harness 0.3.0-rc.1 和 0.2.2-rc.5 Windows x64**。支持 1–8 个独立成员、六种内置职责模板和自定义模板，同一模板可用于多个成员。每个成员有独立模型、提示词、工具集、Preset 和 Session，并保留 rc.7 的 Standby 替换及持久退役。effort 默认 `max`。旧版 Team `0.6.0-rc.1` 不含 Harness 0.3.0-rc.1 适配。
 
-## 安装候选
+## 安装预发行版
 
-1. 从 [0.6.0-rc.1 发行页](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.1)下载 `dsh-subagent-live-rc2-local-0.6.0-rc.1.tgz` 与同名 `.sha256` 文件。该包与[合入后 Windows 验收](https://github.com/08mamba24/dsh-team-presets/actions/runs/45040445737)实际安装的 TGZ 完全一致。旧 `v0.5.0-rc.7` 发行资产保留为迁移基线。
+1. 从 [0.6.0-rc.2 发行页](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.2)下载 `dsh-subagent-live-rc2-local-0.6.0-rc.2.tgz`、同名 `.sha256` 文件和验收摘要。用 PowerShell 的 `Get-FileHash .\dsh-subagent-live-rc2-local-0.6.0-rc.2.tgz -Algorithm SHA256` 核对校验值。
 2. 在 Harness 官方插件管理器安装完整 TGZ。默认组件使用当前会话；无需填写 Session ID 或运行 prepare。若已有旧个人绑定包，保留原组件及 Preset，先核对迁移方案，避免已有成员失去预设。
 3. 在 Agent 会话说“使用 dsh-team-configure，帮我配置团队模型、effort 和工具集”，按 [模型与提示词](MODELS-AND-PROMPTS.md) 选择实际模型并保存。skill 随插件全局注册到该 profile，不需要每个项目单独安装。
 4. 在原生子智能体模型选择中授权所需路由，保存后使用新根会话。执行 `/dsh-team plan` 核对创建／冲突计划，再执行 `/dsh-team launch`。plan 不调用模型；launch 会调用模型，并由原生 policy/adapter 再次校验。
@@ -13,7 +13,7 @@
 
 运行中增员使用 `add` 并提供完整成员配置；仅填写 `role` 不会替代必需的模型、persona、prompt 和工具字段。配置器可先查询职责模板、生成新成员并预览保存。移除使用 `remove` 的 `name` 参数，先完成或明确改派该成员的未完成责任，包括尚未 claim 的种子任务。失败增员的名字仍被持久保留，不应同名自动重试。
 
-如果 workflow 还没有成功结果，则此候选还没有 Windows 实跑证据，不应把源码检查当成安装验收。已发布的 `v0.5.0-rc.2` 只支持 macOS，不含 Windows 适配或默认 max 改动。
+请按本次 TGZ 的摘要核对 Windows 验收记录。[历史 Windows 验收](https://github.com/08mamba24/dsh-team-presets/actions/runs/45040445737)对应 Team `0.6.0-rc.1`。旧版 `v0.5.0-rc.7` 保留为迁移基线，`v0.5.0-rc.2` 仅支持 macOS。
 
 Windows 的应用目录从运行中的 `DeepSeek Harness.exe` 定位，支持带空格的安装路径、用户目录安装与 Program Files 安装。插件同时核对物理 `resources/app.asar` SHA256 和原生模块版本；未知归档继续拒绝加载。指纹见 [支持矩阵](HOST-COMPATIBILITY.md)。
 

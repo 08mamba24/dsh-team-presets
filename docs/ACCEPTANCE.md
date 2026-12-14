@@ -1,8 +1,8 @@
 # Acceptance and release scope
 
-## Harness 0.3.0-rc.1 source adaptation
+## Team 0.6.0-rc.2 for Harness 0.3.0-rc.1
 
-This change adapts the Team runtime and its compatibility checks to Harness 0.3.0-rc.1. It retains package version `0.6.0-rc.1` while under source review; it does not replace the existing release asset or install into a daily profile. The [Host matrix](HOST-COMPATIBILITY.md) identifies the exact official archives and upstream tag.
+The [0.6.0-rc.2 prerelease](https://github.com/08mamba24/dsh-team-presets/releases/tag/v0.6.0-rc.2) packages the adaptation merged in [PR #17](https://github.com/08mamba24/dsh-team-presets/pull/17). It targets Harness 0.3.0-rc.1 and retains 0.2.2-rc.5 on macOS arm64 and Windows x64. Check the [Host matrix](HOST-COMPATIBILITY.md) and match the installed TGZ to its release checksum and acceptance summary.
 
 Validation has separate boundaries:
 
@@ -10,7 +10,7 @@ Validation has separate boundaries:
 - Isolated npm runtimes exercise real Cordis registration, Agent/session creation and native tool execution on 0.2.2-rc.5 and 0.3.0-rc.1. These tests use local provider fixtures, temporary data and no remote model calls. A missing physical App archive deliberately prevents npm from claiming full current-entry acceptance.
 - The upstream workflow checks each exact plugin entrypoint on macOS arm64 and Windows x64, records package and Host digests, and runs installed-package/native profile acceptance. Read the candidate PR's actual run and receipts; this description does not claim that an unexecuted platform passed.
 
-The existing published TGZ and former main fail the 0.3.0-rc.1 catalog/list probes; those records remain under their own identities even when the adaptation candidate passes. Their 0.2.2-rc.5 control results remain separate. A failing published entrypoint cannot be closed using candidate-only success. Final independent review, workflow provenance, exact installed package receipts and merged-source checks belong to the candidate's PR record.
+The earlier Team 0.6.0-rc.1 TGZ and pre-adaptation source failed the Harness 0.3.0-rc.1 tool-catalog and member-list probes. The [merged-source run](https://github.com/08mamba24/dsh-team-presets/actions/runs/48988941336) records the old package and the adapted main branch separately. Its results apply to those exact artifacts. The release summary identifies the checks performed on the new package.
 
 ## 0.6.0-rc.1 multi-member candidate
 
