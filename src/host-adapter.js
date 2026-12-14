@@ -68,7 +68,7 @@ export async function loadHostAdapter({ version, load }) {
 
 function registryVersion(version) {
   if (version === '0.2.2-rc.2' || version === '0.2.2-rc.5') return false;
-  if (version === '0.3.0-rc.1') return true;
+  if (version === '0.3.0-rc.1' || version === '0.3.0-rc.2') return true;
   fail('UNSUPPORTED_HOST_API_VERSION');
 }
 

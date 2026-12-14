@@ -12,6 +12,14 @@ The official release feed is [deepseek-ai/deepseek-harness releases](https://git
 | 0.3.0-rc.1 / macOS arm64 | `a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
 | 0.3.0-rc.1 / Windows x64 | `a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
 
+## Harness 0.3.0-rc.2 interface checks
+
+Team `v0.6.0-rc.2` targets Harness `0.3.0-rc.1`. Its role tool catalog rejects Harness
+`0.3.0-rc.2` with `UNSUPPORTED_HOST_API_VERSION` in the [npm probe](https://github.com/08mamba24/dsh-team-presets/actions/runs/49249624758).
+The source adapter now selects the registry pipeline and live model policy for this exact API version.
+Desktop installation remains restricted to the reviewed matrix above. Track the two platform checks in
+[issue #19](https://github.com/08mamba24/dsh-team-presets/issues/19).
+
 ## Harness 0.3.0-rc.1 adaptation
 
 The official tag resolves to `bb6cdc38265d7e445b9ae6e18ff025cc918a9b87`. The earlier `v0.6.0-rc.1` TGZ and the previous `main` (`6f655981b8f218591a4d939d1a9bfa3d05e87306`) fail the new tool-catalog and member-list interface probes. Team 0.6.0-rc.2 replaces the removed executor assembly, uses the native registry and tool-step execution contracts, reads `Context.root`, accepts the new `{running, limit, agents}` list shape, and rechecks live model authorization after asynchronous boundaries. Children inherit the effective native working directory.
