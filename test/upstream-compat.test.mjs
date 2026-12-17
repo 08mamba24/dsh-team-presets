@@ -342,18 +342,25 @@ test('an old tag move is still observed after Desktop feeds advance; its atteste
   assert.equal(old[0].commit, 'c'.repeat(40));
 });
 
-test('rc.1 proposes only the two feed-verified, platform-specific app archives', async () => {
+test('rc.1 and rc.3 admit only their feed-verified, platform-specific app archives', async () => {
   const { hostVersionForArchive } = await import('../src/host-support.js');
   const { readFile } = await import('node:fs/promises');
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  const mac = 'a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff';
-  const win = 'a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1';
-  for (const [target, good, other] of [['darwin', mac, win], ['win32', win, mac]]) {
-    assert.equal(hostVersionForArchive(good, target), '0.3.0-rc.1');
-    assert.equal(hostVersionForArchive(other, target), undefined);
-    assert.equal(hostVersionForArchive(good.slice(0, -1) + '0', target), undefined);
+  const hosts = [
+    ['0.3.0-rc.1', 'a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff',
+      'a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1'],
+    ['0.3.0-rc.3', '845de931bcd2376a3c0bd1116bedecddaefdb1803a9bce6f0cc632647b549640',
+      'ce00d0e1460985f56dabd61379c3997f2399947754c09be13dfbbf2548153917'],
+  ];
+  for (const [version, mac, win] of hosts) {
+    for (const [target, good, other] of [['darwin', mac, win], ['win32', win, mac]]) {
+      assert.equal(hostVersionForArchive(good, target), version);
+      assert.equal(hostVersionForArchive(other, target), undefined);
+      const mutated = good.slice(0, -1) + (good.endsWith('0') ? '1' : '0');
+      assert.equal(hostVersionForArchive(mutated, target), undefined);
+    }
   }
-  assert.deepEqual(manifest.engines.dsh.split(' || '), ['0.2.2-rc.2', '0.2.2-rc.5', '0.3.0-rc.1']);
+  assert.deepEqual(manifest.engines.dsh.split(' || '), ['0.2.2-rc.2', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3']);
 });
 
 test('registry and session binding changes are visible to upstream comparison', () => {

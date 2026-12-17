@@ -11,6 +11,34 @@ The official release feed is [deepseek-ai/deepseek-harness releases](https://git
 | 0.2.2-rc.5 / Windows x64 | `5ec8acd9e72b93b6680c953c1be44a729fd3a5170e472e8025690a1713d20f69` | Official NSIS payload statically inspected; 85 relevant source files match the official tag. Windows Actions verifies installation, Host plan, persistence and removal; see [Windows scope](WINDOWS.md). |
 | 0.3.0-rc.1 / macOS arm64 | `a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
 | 0.3.0-rc.1 / Windows x64 | `a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
+| 0.3.0-rc.3 / macOS arm64 | `845de931bcd2376a3c0bd1116bedecddaefdb1803a9bce6f0cc632647b549640` | Team 0.6.0-rc.3 candidate. [Official archive observation](https://github.com/08mamba24/dsh-team-presets/actions/runs/49996948443/job/154114225178). |
+| 0.3.0-rc.3 / Windows x64 | `ce00d0e1460985f56dabd61379c3997f2399947754c09be13dfbbf2548153917` | Team 0.6.0-rc.3 candidate. [Official archive observation](https://github.com/08mamba24/dsh-team-presets/actions/runs/49996948443/job/154120141358). |
+
+## Harness 0.3.0-rc.3 interface checks
+
+The published Team `v0.6.0-rc.2` fails `role-tool-catalog` with `UNSUPPORTED_HOST_API_VERSION` on
+Harness `0.3.0-rc.3`. See the [npm probe](https://github.com/08mamba24/dsh-team-presets/actions/runs/49760646256).
+The source adapter recognizes this exact API version and reads tools from the selected native root.
+An empty `allow` list offers no native tools. A populated list limits the tools visible in its scope.
+A PTC root exposes only `run_code` to the model. See the
+[Host's native name filter](https://github.com/deepseek-ai/deepseek-harness/blob/181d6850adc0aee018af2e4d66def7f42f23e3be/packages/core/tool-registry-native/src/index.ts).
+
+The npm probe mounts the official root in sibling scopes with `[]`, `["read"]`, and `["write"]`.
+It captures a `write` capability, unloads that root, and replaces it with a read-only root in the same
+scope. The captured write loses authority and the sibling read stays available. These checks run
+inside `role-tool-catalog` alongside `plugin-entries` and `native-member-list`.
+
+The 0.6.0-rc.3 installation candidate admits the two exact RC3 archives in the table.
+Track Desktop lifecycle and migration evidence for the candidate in
+[issue #21](https://github.com/08mamba24/dsh-team-presets/issues/21).
+
+## Harness 0.3.0-rc.2 interface checks
+
+Team `v0.6.0-rc.2` targets Harness `0.3.0-rc.1`. Its role tool catalog rejects Harness
+`0.3.0-rc.2` with `UNSUPPORTED_HOST_API_VERSION` in the [npm probe](https://github.com/08mamba24/dsh-team-presets/actions/runs/49249624758).
+The source adapter now selects the registry pipeline and live model policy for this exact API version.
+Desktop installation remains restricted to the reviewed matrix above. Track the two platform checks in
+[issue #19](https://github.com/08mamba24/dsh-team-presets/issues/19).
 
 ## Harness 0.3.0-rc.1 adaptation
 
