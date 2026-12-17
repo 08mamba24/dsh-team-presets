@@ -73,7 +73,8 @@ the plugin. An unknown archive is `needs-review`: the monitor does not change
 `REVIEWED_HOSTS`, broaden `engines.dsh`, or run business work around admission.
 With an already reviewed archive, the native CLI installs the exact TGZ, and
 version-appropriate native suites from the monitor checkout exercise the
-CLI-installed TGZ. The rc.5 control runs all eight suites. rc.1 runs six core
+CLI-installed TGZ. The rc.5 control runs all eight suites. Each migration target
+(`0.3.0-rc.1`, `0.3.0-rc.3`) runs six core
 suites and the cross-Host migration scenarios described below. Both
 the harness and receipt digests are recorded. This lets a harness defect be
 corrected without changing an immutable release artifact. The suites cover
@@ -118,17 +119,17 @@ pending result without implying execution.
 
 ## Cross-Host migration
 
-Each rc.1 Desktop observation with an available installer shares a disposable
+Each `0.3.0-rc.1` or `0.3.0-rc.3` Desktop observation with an available installer shares a disposable
 runner with its matching rc.5 control. The pair uses the same plugin identity,
 platform and entrypoint. Only the rc.5 installer bytes are reused through a
 job-local path under `RUNNER_TEMP`. Each use checks the frozen SHA256. The
 control and observation execute as separate steps with independent results.
-The rc.1 step still runs when the control fails. Other versions and unpaired
+The upgrade step still runs when the control fails. Other versions and unpaired
 controls keep their own jobs.
 
 The monitor runs three independent upgrade scenarios on each supported platform.
 
-| Scenario | rc.5 seed plugin | rc.1 upgrade |
+| Scenario | rc.5 seed plugin | rc.1 / rc.3 upgrade |
 | --- | --- | --- |
 | `rc6-changed` | 0.5.0-rc.6 | Replacement with changed defaults |
 | `rc6-unchanged` | 0.5.0-rc.6 | Replacement with unchanged defaults |
@@ -137,7 +138,7 @@ The monitor runs three independent upgrade scenarios on each supported platform.
 For each scenario, the reviewed rc.5 executable starts the old package and
 creates settings and nonempty root and member histories in an isolated profile.
 After clean exit, the supervisor verifies the saved records before launching the
-official rc.1 executable against the same data with the installed plugin for this
+official rc.1 or rc.3 executable against the same data with the installed plugin for this
 entrypoint. The checks cover identity, task ownership, default policy, permission
 revocation and cold continuation. Fixture failures, missing receipts, invalid
 host identities and failed cleanup are infrastructure errors. A source-bound
@@ -235,10 +236,14 @@ SHA as the candidate, exercise planning/platform/npm jobs, and upload report
 previews. Do not dispatch the same candidate again after such a push. The schedule becomes active after the workflow is merged into main.
 
 A push whose ref exactly matches `refs/heads/compat/dsh-v<version>` or
-`refs/heads/compat/migration/dsh-v0.3.0-rc.1` selects only that upstream release
-and its rc.5 regression controls. The migration branch accepts only rc.1.
+`refs/heads/compat/migration/dsh-v<version>` for a migration target (`0.3.0-rc.1`,
+`0.3.0-rc.3`) selects only that upstream release
+and its rc.5 regression controls.
 Malformed versions and unsupported migration targets fail planning. An explicit
 manual `tag` takes precedence. Schedules still discover all applicable releases.
+Such a push tests the pushed head's own package. To migrate a candidate prepared
+on another branch, dispatch the workflow from a ref that carries the migration
+orchestration with `tag` set and that exact candidate commit as `plugin_ref`.
 
 
 ## Report contract for a local maintenance reader

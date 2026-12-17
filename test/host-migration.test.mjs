@@ -18,11 +18,13 @@ const scratch = async t => {
   return dir;
 };
 
-function fixture(target) {
+const UPGRADES = ['0.3.0-rc.1', '0.3.0-rc.3'];
+
+function fixture(target, version = UPGRADES[0]) {
   const archives = REVIEWED_HOSTS[target === 'mac-arm64' ? 'darwin' : 'win32'];
   const seed = { version: '0.2.2-rc.5', archiveSha256: archives['0.2.2-rc.5'],
     installerSha256: REVIEWED_INSTALLERS[target].sha256, executableSha256: hash('old') };
-  const upgrade = { version: '0.3.0-rc.1', archiveSha256: archives['0.3.0-rc.1'],
+  const upgrade = { version, archiveSha256: archives[version],
     installerSha256: hash('new-installer'), executableSha256: hash('new') };
   const scenarios = MIGRATION_SCENARIOS.map((name, i) => ({ name, legacySha256: LEGACY_SHA256[name],
     settingsCount: 1, sessionCount: 3, dataSha256: hash(i), recordSha256: hash(i+3),
@@ -34,21 +36,46 @@ function fixture(target) {
       seed, upgrade, scenarios } };
 }
 
-for (const target of ['mac-arm64', 'win-x64']) test(target + ' requires two bound hosts and three independent migrations', () => {
-  const raw = fixture(target);
+for (const target of ['mac-arm64', 'win-x64']) for (const version of UPGRADES)
+test(`${target} requires two bound hosts and three independent migrations up to ${version}`, () => {
+  const raw = fixture(target, version);
   assert.ok(isVerifiedMigration(raw.migrationCoverage, raw));
   for (const mutate of [
     c => { c.seed = c.upgrade; }, c => { c.seed.installerSha256 = hash('other'); },
     c => { c.upgrade.executableSha256 = hash('wrong'); }, c => { c.upgrade.archiveSha256 = c.seed.archiveSha256; },
+    // Another target's version or archive cannot stand in for this Host.
+    c => { c.upgrade.version = UPGRADES.find(other => other !== version); },
+    c => { c.upgrade.archiveSha256 = REVIEWED_HOSTS[target === 'mac-arm64' ? 'darwin' : 'win32'][UPGRADES.find(other => other !== version)]; },
     c => { c.scenarios[2].legacySha256 = c.scenarios[0].legacySha256; }, c => { c.scenarios[2].checks = 1; },
     c => { c.scenarios[1].dataSha256 = c.scenarios[0].dataSha256; }, c => { c.scenarios[0].sessionCount = 0; },
     c => { c.scenarios.pop(); }, c => { c.sourceHead = 'unbound'; }, c => { c.scenarios[1] = null; },
   ]) {
     const coverage = structuredClone(raw.migrationCoverage);
     mutate(coverage);
-    assert.equal(isVerifiedMigration(coverage, raw), false);
+    assert.equal(isVerifiedMigration(coverage, raw), false, mutate.toString());
   }
   assert.equal(isVerifiedMigration(raw.migrationCoverage, { ...raw, isolatedDataRemoved: false }), false);
+});
+
+test('the supervisor table names every migration target on both platforms', async () => {
+  // A target without an admitted archive could not be pinned and must not be listed.
+  const { MIGRATION_TARGETS } = await import('../.github/scripts/host-migration.mjs');
+  for (const platform of ['darwin', 'win32']) {
+    assert.match(REVIEWED_HOSTS[platform]['0.2.2-rc.5'], /^[a-f0-9]{64}$/);
+    for (const version of MIGRATION_TARGETS) {
+      assert.match(REVIEWED_HOSTS[platform][version] ?? '', /^[a-f0-9]{64}$/, platform + ' ' + version);
+    }
+  }
+});
+
+test('a Host outside the migration targets cannot carry migration evidence or start the supervisor', async () => {
+  // rc.5 has a reviewed archive, so only the target list keeps it from upgrading itself.
+  for (const version of ['0.2.2-rc.5', '0.3.0-rc.2']) {
+    const raw = fixture('mac-arm64', version);
+    assert.equal(isVerifiedMigration(raw.migrationCoverage, raw), false, version);
+  }
+  const { prepareMigration } = await import('../.github/scripts/host-migration.mjs');
+  await assert.rejects(prepareMigration({ version: '0.3.0-rc.2' }), /Not a migration target/);
 });
 
 test('migration phase needs the actual child, handoff and complete assertions', () => {

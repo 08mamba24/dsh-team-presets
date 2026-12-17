@@ -688,6 +688,7 @@ test('migration refs select exactly one release, with no fallback to the histori
   const trigger = { eventName: 'push', ref: prefix + '0.3.0-rc.1' };
   const tag = monitor.upstreamTagForTrigger(trigger);
   assert.equal(tag, 'dsh-v0.3.0-rc.1');
+  assert.equal(monitor.upstreamTagForTrigger({ ...trigger, ref: prefix + '0.3.0-rc.3' }), 'dsh-v0.3.0-rc.3');
   assert.equal(monitor.upstreamTagForTrigger({ ...trigger, tag: 'dsh-v0.2.2-rc.5' }), 'dsh-v0.2.2-rc.5');
   for (const eventName of ['schedule', 'workflow_dispatch', 'pull_request']) {
     assert.equal(monitor.upstreamTagForTrigger({ ...trigger, eventName }), undefined);
@@ -704,18 +705,68 @@ test('migration refs select exactly one release, with no fallback to the histori
 });
 
 async function migrationPlan(tag = 'dsh-v0.3.0-rc.1') {
-  const sourceApi = planApi();
+  const version = tag.slice(5), sourceApi = planApi();
+  // rc.3 has no source attestation, so its plan keeps `source.reviewed` false.
+  const commit = monitor.REVIEWED_SOURCE_COMMITS[version] ?? 'e'.repeat(40);
   const api = async path => {
     if (path.startsWith('repos/deepseek-ai/deepseek-harness/releases?')) {
-      return ['0.2.2-rc.5', '0.2.3-alpha.2', '0.3.0-rc.1'].map(version => ({ tag_name: 'dsh-v' + version }));
+      return ['0.2.2-rc.5', '0.2.3-alpha.2', '0.3.0-rc.1', '0.3.0-rc.3'].map(version => ({ tag_name: 'dsh-v' + version }));
     }
-    if (path.endsWith('/commits/dsh-v0.3.0-rc.1')) return { sha: monitor.REVIEWED_SOURCE_COMMITS['0.3.0-rc.1'] };
+    if (path.endsWith('/commits/' + tag)) return { sha: commit };
     return sourceApi(path);
   };
   return makePlan({ api, repo: 'owner/repo', pluginRef: candidateSha, tag,
-    feedReader: async target => parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1').replaceAll('mac-arm64', target)
+    feedReader: async target => parseFeed(feed.replaceAll('0.2.2-rc.5', version).replaceAll('mac-arm64', target)
       .replaceAll('.zip', target === 'win-x64' ? '.exe' : '.zip'), target) });
 }
+
+test('rc.3 pairs each observation with its own rc.5 control and accepts only the upgrade bound to its archive', async () => {
+  const { REVIEWED_HOSTS } = await import('../src/host-support.js');
+  const plan = await migrationPlan('dsh-v0.3.0-rc.3');
+  const { cases, npmCases } = plan;
+  const matrix = monitor.canaryMatrix(cases);
+  assert.equal(matrix.length, 6);
+  assert.ok(matrix.every(c => c.version === '0.3.0-rc.3' && !c.control && c.source.reviewed === false
+    && c.baselineCase.version === BASELINE.version && c.baselineCase.target === c.target
+    && c.baselineCase.entrypoint === c.entrypoint && fingerprint(c.baselineCase) === c.baselineCase.fingerprint));
+  const c = cases.find(c => c.entrypoint === 'candidate' && !c.control && c.target === 'mac-arm64');
+  const receipt = await migrated(c);
+  const normalized = normalizeResult(c, receipt);
+  // Without a source attestation a complete migration still stays needs-review.
+  assert.equal(normalized.status, 'needs-review');
+  assert.equal(normalized.candidateChecksPassed, true);
+  assert.equal(normalized.stage, 'complete');
+  assert.equal(normalized.migrationCoverage.status, 'verified');
+  assert.equal(receipt.archiveSha256, REVIEWED_HOSTS.darwin['0.3.0-rc.3']);
+  for (const alter of [
+    r => { r.migrationCoverage.upgrade.version = '0.3.0-rc.1'; },
+    r => { r.migrationCoverage.upgrade.archiveSha256 = REVIEWED_HOSTS.darwin['0.3.0-rc.1']; },
+    r => { r.archiveSha256 = REVIEWED_HOSTS.darwin['0.3.0-rc.1']; },
+    r => { r.migrationCoverage.seed.version = '0.3.0-rc.3'; },
+    r => { r.migrationCoverage.scenarios[2].dataSha256 = r.migrationCoverage.scenarios[0].dataSha256; },
+    r => { delete r.migrationCoverage.scenarios[1].recordSha256; },
+  ]) {
+    const bad = structuredClone(receipt);
+    alter(bad);
+    assert.equal(normalizeResult(c, bad).status, 'infrastructure-error', alter.toString());
+  }
+  // A Host outside the targets cannot borrow that evidence.
+  const other = { ...c, version: '0.3.0-rc.2', tag: 'dsh-v0.3.0-rc.2' };
+  other.fingerprint = fingerprint(other);
+  assert.equal(normalizeResult(other, { ...verified(other), stage: 'complete', nativeChecksPassed: true,
+    migrationCoverage: structuredClone(receipt.migrationCoverage) }).status, 'infrastructure-error');
+  applyPlanResults(plan, [...await Promise.all(cases.map(migrated)), ...npmCases.map(npmPassed)],
+    'https://github.com/owner/repo/actions/runs/1');
+  const state = plan.states['0.3.0-rc.3'];
+  for (const target of monitor.TARGETS) for (const lane of ['published', 'current', 'candidate']) {
+    const r = state.entrypoints[lane].observations[target];
+    assert.equal(r.status, 'needs-review', lane + ' ' + target);
+    assert.equal(r.stage, 'complete');
+    assert.equal(r.migrationCoverage.status, 'verified');
+  }
+  const issue = await publishVersion(async (_path, { body }) => ({ number: 2, ...body }), 'owner/repo', state, []);
+  assert.equal(issue.state, 'open');
+});
 
 test('each rc.1 canary shares just its own baseline download without merging result identities', async () => {
   const { cases } = await migrationPlan();
@@ -768,9 +819,10 @@ test('migration CI checks both harnesses, reuses local control bytes and uploads
   assert.doesNotMatch(canary, /path: compat-result\/\s|GH_TOKEN|issues: write/);
 });
 
-test('only source-bound migration assertions against the exact rc.1 Host are product failures', async () => {
-  const c = { ...observation, version: '0.3.0-rc.1', tag: 'dsh-v0.3.0-rc.1', commit: monitor.REVIEWED_SOURCE_COMMITS['0.3.0-rc.1'],
-    artifact: parseFeed(feed.replaceAll('0.2.2-rc.5', '0.3.0-rc.1'), 'mac-arm64') };
+for (const [version, commit] of [['0.3.0-rc.1', monitor.REVIEWED_SOURCE_COMMITS['0.3.0-rc.1']], ['0.3.0-rc.3', 'e'.repeat(40)]])
+test('only source-bound migration assertions against the exact ' + version + ' Host are product failures', async () => {
+  const c = { ...observation, version, tag: 'dsh-v' + version, commit,
+    artifact: parseFeed(feed.replaceAll('0.2.2-rc.5', version), 'mac-arm64') };
   c.fingerprint = fingerprint(c);
   const failed = await migrationFailure(c);
   const { failureProof } = failed;

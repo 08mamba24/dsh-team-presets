@@ -10,8 +10,10 @@ import { pipeline } from 'node:stream/promises';
 import { classifyProbe, failureAssertions, CLASSIFICATION_PROBES, suitesFor, migrationCoverageFor, legacyMigrationSuites, REVIEWED_INSTALLERS } from './upstream-contract.mjs';
 
 import { bindPackage, cachedControl, claimApplication, hashFile, isVerifiedMigration, isMigrationFailure, MIGRATION_SCENARIOS,
-  LEGACY_SHA256, prepareMigration } from './host-migration.mjs';
+  MIGRATION_TARGETS, LEGACY_SHA256, prepareMigration } from './host-migration.mjs';
 export { hashFile };
+
+import { REVIEWED_HOSTS } from '../../src/host-support.js';
 
 export function isolatedEnvironment(lab, resources, platform = process.platform, source = process.env) {
   const home = join(lab, 'home'), temporary = join(lab, 'tmp');
@@ -238,12 +240,15 @@ async function main() {
     result.admission = hostVersionForArchive(result.archiveSha256) === c.version ? 'reviewed' : 'unreviewed';
     const sourceHead = 'tgz-sha256:' + result.pluginSha256;
     let migration;
-    if (c.version === '0.3.0-rc.1' && result.admission === 'reviewed') {
+    if (MIGRATION_TARGETS.includes(c.version) && result.admission === 'reviewed') {
+      // Both migration Hosts are pinned from this checkout's table, while admission
+      // above used the candidate's own copy. They must name the same archive.
+      assert.equal(REVIEWED_HOSTS[process.platform][c.version], result.archiveSha256, 'Runner and candidate archive tables disagree');
       stage = 'migration';
       const dir = join(lab, 'seed'); await mkdir(dir);
       const baseline = await extractDesktop(dir, REVIEWED_INSTALLERS[c.target], env, scope);
       const legacy = { rc6: await legacyPackage(lab, env, 'rc6-changed'), rc7: await legacyPackage(lab, env, 'rc7-multi-role') };
-      migration = await prepareMigration({ lab, target: c.target, sourceHead, plugin, run, requireProof,
+      migration = await prepareMigration({ lab, target: c.target, version: c.version, sourceHead, plugin, run, requireProof,
         checkPlugin: await bindPackage(plugin, pluginTgz, result.pluginSha256), legacy, isolatedEnvironment });
       await activateDesktop(baseline, scope, { env, cwd: lab });
       await migration.seed(baseline);
@@ -364,7 +369,7 @@ async function main() {
         await rm(lab, { recursive: true });
       }
       result.isolatedDataRemoved = true;
-      if (result.status === 'verified' && c.version === '0.3.0-rc.1') {
+      if (result.status === 'verified' && MIGRATION_TARGETS.includes(c.version)) {
         assert.ok(isVerifiedMigration(result.migrationCoverage, result), 'Incomplete migration receipt');
       } else if (result.status === 'incompatible' && MIGRATION_SCENARIOS.includes(result.failureProof?.suite)) {
         assert.ok(isMigrationFailure(result.failureProof, result), 'Incomplete migration failure proof');

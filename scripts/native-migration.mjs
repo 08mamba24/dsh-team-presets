@@ -8,7 +8,9 @@ import { createRequire } from 'node:module';
 import { isAbsolute, join, relative } from 'node:path';
 import { assertHostExecutable, hostVersionForArchive } from '../src/host-support.js';
 
-const versions = { seed: '0.2.2-rc.5', upgrade: '0.3.0-rc.1' };
+// Keep `upgrade` equal to MIGRATION_TARGETS in the supervisor; a test compares both.
+export const MIGRATION_HOSTS = Object.freeze({ seed: Object.freeze(['0.2.2-rc.5']),
+  upgrade: Object.freeze(['0.3.0-rc.1', '0.3.0-rc.3']) });
 const roles = 'rc7-multi-role';
 
 export async function verifyRetiredTurn({ ctx, root, childId, text, signal, timeoutMs, ownSessionEvents, pollReplacement }) {
@@ -32,7 +34,7 @@ export async function verifyRetiredTurn({ ctx, root, childId, text, signal, time
 
 export function migrationAssertions(scenario, phase) {
   assert.ok(['rc6-changed', 'rc6-unchanged', roles].includes(scenario), 'unknown migration scenario');
-  assert.ok(Object.hasOwn(versions, phase), 'unknown migration phase');
+  assert.ok(Object.hasOwn(MIGRATION_HOSTS, phase), 'unknown migration phase');
   return phase === 'seed' ? ['legacy-launch', 'owned-task'] :
     ['identity', 'task-owner', 'defaults', scenario === roles ? 'explicit-add' : 'replacement', 'revocation', 'cold-resume'];
 }
@@ -139,7 +141,8 @@ export async function beginMigration({ lab, runtime, legacyPlugin, sourceHead, s
   assert.equal(relative(join(archive, 'dsh'), runtime), '');
   const [exeSha256, archiveSha256] = await Promise.all([digest(process.execPath), digest(archive)]);
   const hostVersion = hostVersionForArchive(archiveSha256);
-  assert.equal(hostVersion, versions[phase], 'wrong migration host');
+  // The supervisor has already pinned this phase's archive to one reviewed Host.
+  assert.ok(MIGRATION_HOSTS[phase].includes(hostVersion), 'wrong migration host');
   const host = createRequire(join(runtime, 'package.json'));
   assert.equal(JSON.parse(await readFile(host.resolve('@deepseek-ai/dsh-tools/package.json'), 'utf8')).version, hostVersion);
   const binding = { path, sourceHead, scenario };

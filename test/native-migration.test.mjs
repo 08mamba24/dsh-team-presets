@@ -9,6 +9,13 @@ import { migrationAssertions, migrationRecord, verifyRestoredTeam, verifyRetired
 
 const sourceHead = 'a'.repeat(40);
 
+test('the in-Host harness admits exactly the supervisor’s migration Hosts', async () => {
+  const [{ MIGRATION_HOSTS }, { MIGRATION_TARGETS }] = await Promise.all([
+    import('../scripts/native-migration.mjs'), import('../.github/scripts/host-migration.mjs')]);
+  assert.deepEqual([...MIGRATION_HOSTS.upgrade], [...MIGRATION_TARGETS]);
+  assert.deepEqual([...MIGRATION_HOSTS.seed], ['0.2.2-rc.5']);
+});
+
 test('a revoked member must receive this probe, finish blocked and settle even when delivery is delayed', async () => {
   const root = { session: { id: 'root' } }, childId = 'old', text = 'retired probe';
   const inbox = (seq, sender = 'root', message = text) => ({ seq, type: 'agent/inbox/spliced', data: {

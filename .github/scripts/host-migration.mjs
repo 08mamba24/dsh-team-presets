@@ -11,7 +11,11 @@ import { REVIEWED_INSTALLERS, LEGACY_MIGRATION_SUITES, classifyProbe } from './u
 import { REVIEWED_HOSTS } from '../../src/host-support.js';
 import { migrationAssertions, migrationRecord } from '../../scripts/native-migration.mjs';
 
-const OLD = '0.2.2-rc.5', CURRENT = '0.3.0-rc.1';
+const OLD = '0.2.2-rc.5';
+// Desktop Hosts that restore what the reviewed rc.5 Host persisted. Each needs
+// its own archive admission, and the in-Host harness lists the same versions.
+export const MIGRATION_TARGETS = Object.freeze(['0.3.0-rc.1', '0.3.0-rc.3']);
+const isTarget = version => MIGRATION_TARGETS.includes(version);
 export const MIGRATION_SCENARIOS = ['rc6-changed', 'rc6-unchanged', 'rc7-multi-role'];
 const rc6 = '2cf65d1b843ead3b5fc051df2f1b6f8027022c4ecabb1d9d0375173cfd47f03d';
 export const LEGACY_SHA256 = { 'rc6-changed': rc6, 'rc6-unchanged': rc6,
@@ -32,12 +36,12 @@ export async function hashFile(path, algorithm = 'sha256', encoding = 'hex') {
 // Both a successful migration and a product assertion need a validated old
 // profile and the corresponding native harness running on the new host.
 function migrationEvidence(c, result, control) {
-  const hashes = archives(result?.target);
-  if (!hashes || result.version !== CURRENT || result.isolatedDataRemoved !== true
+  const hashes = archives(result?.target), current = result?.version;
+  if (!hashes || !isTarget(current) || result.isolatedDataRemoved !== true
     || !digest(result.pluginSha256) || c?.sourceHead !== 'tgz-sha256:' + result.pluginSha256
     || c.seed?.version !== OLD || c.seed.archiveSha256 !== hashes[OLD] || !digest(c.seed.executableSha256)
     || c.seed.installerSha256 !== REVIEWED_INSTALLERS[result.target].sha256
-    || c.upgrade?.version !== CURRENT || c.upgrade.archiveSha256 !== hashes[CURRENT]
+    || c.upgrade?.version !== current || c.upgrade.archiveSha256 !== hashes[current]
     || !['archiveSha256', 'executableSha256', 'installerSha256'].every(k => digest(result[k]) && c.upgrade[k] === result[k])
     || !Array.isArray(result.suites)) return;
   const core = result.suites.filter(s => !LEGACY_MIGRATION_SUITES.includes(s?.name));
@@ -48,7 +52,7 @@ function migrationEvidence(c, result, control) {
       && digest(probe.receiptSha256) && digest(probe.harnessSha256)) return probe.harnessSha256;
   });
   if (!harnesses.every(digest) || harnesses[0] === harnesses[1]) return;
-  // The rc.1 legacy aliases intentionally mirror upgrade receipts. On rc.5
+  // The legacy aliases on an upgraded Host intentionally mirror upgrade receipts. On rc.5
   // both legacy probes are independent runs of the replacement harness.
   if (!Array.isArray(control?.suites ?? [])) return;
   const baseline = [...(control?.suites ?? [])];
@@ -108,7 +112,7 @@ export function isMigrationFailure(proof, result, control) {
 // migration cannot borrow one. No result takes precedence by arrival order.
 export function migrationConflicts(state, targets) {
   const owners = new Map(), conflicts = new Set();
-  if (state.version !== CURRENT) return conflicts;
+  if (!isTarget(state.version)) return conflicts;
   function claim(hash, migration) {
     if (!digest(hash)) return;
     if (!owners.has(hash)) owners.set(hash, migration);
@@ -263,12 +267,13 @@ export function migrationDiagnostic(phase, scenario, outcome, receipt, step = 'v
 
 // Run ALL seeds before releasing rc.5. The caller switches the actual desktop
 // installation once, then resumes each isolated profile using its original cwd.
-export async function prepareMigration({ lab, target, sourceHead, plugin, checkPlugin, legacy, run, isolatedEnvironment, requireProof }) {
+export async function prepareMigration({ lab, target, version, sourceHead, plugin, checkPlugin, legacy, run, isolatedEnvironment, requireProof }) {
+  assert.ok(isTarget(version), 'Not a migration target');
   const scenarios = [];
   const coverage = { sourceHead, suites: MIGRATION_SCENARIOS, scenarios };
   async function phaseRun(phase, desktop, currentPlugin) {
     const seed = phase === 'seed';
-    const host = await hostIdentity(desktop, seed ? OLD : CURRENT, target)
+    const host = await hostIdentity(desktop, seed ? OLD : version, target)
       .catch(error => { error.diagnostic = { phase, step: 'host-identity' }; throw error; });
     coverage[phase] = host;
     for (const [i, name] of MIGRATION_SCENARIOS.entries()) {

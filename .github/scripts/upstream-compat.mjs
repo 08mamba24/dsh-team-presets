@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MIGRATION_SCENARIOS, isVerifiedMigration, isMigrationFailure, migrationConflicts } from './host-migration.mjs';
+import { MIGRATION_SCENARIOS, MIGRATION_TARGETS, isVerifiedMigration, isMigrationFailure, migrationConflicts } from './host-migration.mjs';
 import { REVIEWED_INSTALLERS, LEGACY_MIGRATION_SUITES, legacyMigrationSuites, contractExportsFor, NPM_CHECKS, suitesFor, migrationCoverageFor, CLASSIFICATION_PROBES, isFailureAssertion, classifyProbe, failureAssertions } from './upstream-contract.mjs';
 
 export const UPSTREAM = 'deepseek-ai/deepseek-harness';
@@ -24,6 +24,7 @@ const fail = message => { throw new Error(message); };
 const checkedVersion = v => typeof v === 'string' && v.length < 80 && VERSION.test(v) ? v : fail('Invalid Harness version');
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const repoName = value => /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value) ? value : fail('Invalid repository');
+const isMigration = c => MIGRATION_TARGETS.includes(c?.version);
 
 function compareVersions(a, b) {
   const [aa, ap] = a.split('-'), [bb, bp] = b.split('-');
@@ -59,7 +60,7 @@ export function upstreamTagForTrigger({ tag, eventName, ref } = {}) {
   if (eventName !== 'push' || typeof ref !== 'string') return undefined;
   const migration = 'refs/heads/compat/migration/';
   const prefix = ref.startsWith(migration) ? migration + 'dsh-v' : 'refs/heads/compat/dsh-v';
-  if (ref.startsWith(migration) && ref !== prefix + '0.3.0-rc.1') fail('Invalid migration branch');
+  if (ref.startsWith(migration) && !MIGRATION_TARGETS.includes(ref.slice(prefix.length))) fail('Invalid migration branch');
   if (!ref.startsWith(prefix)) return undefined;
   const version = ref.slice(prefix.length);
   if (!version || VERSION.exec(version)?.[0] !== version) fail('Invalid compatibility-branch upstream version');
@@ -117,12 +118,12 @@ async function validationDigest() {
   return digest(await Promise.all(files.map(async path => [path, digest(await readFile(join(root, path), 'utf8'))])));
 }
 
-// Pair only a planned rc.1 observation with its own control. The plan and
+// Pair only a planned migration-target observation with its own control. The plan and
 // fingerprints remain per case, including when only one platform is stale.
 export function canaryMatrix(cases) {
   const paired = new Set();
   const entries = cases.map(c => {
-    if (c.control || c.version !== '0.3.0-rc.1' || !c.artifact) return c;
+    if (c.control || !isMigration(c) || !c.artifact) return c;
     const baselineCase = cases.find(b => b.control && b.version === BASELINE.version
       && b.target === c.target && b.entrypoint === c.entrypoint && samePlugin(b.plugin, c.plugin)
       && !paired.has(b));
@@ -182,7 +183,7 @@ export function normalizeResult(c, raw) {
     const apiAssertions = failureAssertions(raw.contract);
     const valid = proof && proof.stage === raw.stage && (proof.stage === 'contract' && proof.suite === 'contract'
       || proof.stage === 'native' && (suiteNames.includes(proof.suite)
-        || c.version === '0.3.0-rc.1' && MIGRATION_SCENARIOS.includes(proof.suite) && isMigrationFailure(proof, raw)))
+        || isMigration(c) && MIGRATION_SCENARIOS.includes(proof.suite) && isMigrationFailure(proof, raw)))
       && proof.sourceHead === sourceHead && DIGEST.test(proof.receiptSha256 ?? '')
       && DIGEST.test(proof.harnessSha256 ?? '')
       && Array.isArray(proof.assertions) && proof.assertions.length > 0 && proof.assertions.every(isFailureAssertion)
@@ -198,10 +199,10 @@ export function normalizeResult(c, raw) {
     return contractValid && raw.admission === 'unreviewed' && Array.isArray(raw.suites) && raw.suites.length === 0
       ? raw : invalid('No complete public API/admission proof');
   }
-  const migrated = c.version === '0.3.0-rc.1' && raw.migrationCoverage?.status === 'verified';
+  const migrated = isMigration(c) && raw.migrationCoverage?.status === 'verified';
   if (migrated) {
     if (raw.stage !== 'complete' || raw.nativeChecksPassed !== true || !isVerifiedMigration(raw.migrationCoverage, raw)) {
-      return invalid('Invalid rc.5 to rc.1 migration evidence');
+      return invalid('Invalid rc.5 to ' + c.version + ' migration evidence');
     }
     // The two legacy aliases must describe the very same upgrade receipts.
     for (const expected of legacyMigrationSuites(raw.migrationCoverage)) {
@@ -296,7 +297,7 @@ function sourceChecksFor(entry, target, control = false) {
     ...(control ? { artifact: REVIEWED_INSTALLERS[target] } : {}) };
   const normalized = normalizeResult(c, result);
   return fingerprint(c) === fp && normalized.status === 'needs-review' && normalized.candidateChecksPassed === true
-    && (c.version !== '0.3.0-rc.1' || normalized.stage === 'complete' && normalized.migrationCoverage?.status === 'verified');
+    && (!isMigration(c) || normalized.stage === 'complete' && normalized.migrationCoverage?.status === 'verified');
 }
 
 function stateFrom(issue) {
@@ -594,7 +595,7 @@ export function applyPlanResults(plan, raw, runUrl) {
   }));
   for (const c of cases) {
     let result = normalized.get(c.fingerprint);
-    if (!c.control && c.probe === 'desktop' && c.version === '0.3.0-rc.1') {
+    if (!c.control && c.probe === 'desktop' && isMigration(c)) {
       const control = plan.states[c.version].entrypoints[c.entrypoint].expected.controls[c.target];
       if (!matchesSeedControl(result, normalized.get(control))) result = invalidResult(c, 'Migration evidence conflicts with rc.5 control');
     }
