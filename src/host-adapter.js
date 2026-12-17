@@ -53,17 +53,19 @@ export function readAuthorizedRoutes(ctx, session) {
 /** The resolver owns where modules come from; this function never searches another installation. */
 export async function loadHostAdapter({ version, load }) {
   const registry = registryVersion(version);
-  const [{ Context }, scopeApi, pipeline] = await Promise.all([
+  const [{ Context }, scopeApi, pipeline, nativeRoot] = await Promise.all([
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-scope'),
     registry ? load('@deepseek-ai/dsh-tools/pipeline') : undefined,
+    version === FILTERED_NATIVE_API ? load('@deepseek-ai/dsh-tool-registry-native') : undefined,
   ]);
   if ((typeof Context !== 'object' || Context === null) && typeof Context !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
   let loaded = loadedAdapters.get(Context);
   if (!loaded) { loaded = []; loadedAdapters.set(Context, loaded); }
-  const prior = loaded.find(record => record.version === version && record.scopeApi === scopeApi && record.pipeline === pipeline);
+  const prior = loaded.find(record => record.version === version && record.scopeApi === scopeApi
+    && record.pipeline === pipeline && record.nativeRoot === nativeRoot);
   if (prior) return prior.adapter;
-  const adapter = createHostAdapter({ version, Context, scopeApi, ...pipeline });
-  loaded.push({ version, scopeApi, pipeline, adapter });
+  const adapter = createHostAdapter({ version, Context, scopeApi, nativeRoot, ...pipeline });
+  loaded.push({ version, scopeApi, pipeline, nativeRoot, adapter });
   return adapter;
 }
 
@@ -74,7 +76,7 @@ function registryVersion(version) {
 }
 
 /** Explicit legacy/new contracts; missing APIs on the selected contract are failures. */
-export function createHostAdapter({ version, Context, scopeApi, ToolStep, NativeToolRegistry,
+export function createHostAdapter({ version, Context, scopeApi, nativeRoot, ToolStep, NativeToolRegistry,
   AgentToolRegistry, ToolExecutionPipeline, executeToolBatch }) {
   const registry = registryVersion(version);
   const views = new WeakMap(), childViews = new WeakMap(), frames = new WeakMap();
@@ -122,6 +124,15 @@ export function createHostAdapter({ version, Context, scopeApi, ToolStep, Native
   }
   const adapter = {
     version, registry,
+    restrictRoleTools(ctx, allow) {
+      ctx.tools.restrict({ allow });
+      if (version === FILTERED_NATIVE_API) {
+        // The inherited mask exempts agent-local registrations. The RC3
+        // native root also filters tools added directly to this Team member.
+        if (typeof nativeRoot?.apply !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
+        nativeRoot.apply(ctx, { allow });
+      }
+    },
     rootContext(ctx) {
       if (registry) return Context?.root === undefined ? undefined : ctx?.[Context.root];
       return Context?.root === undefined ? ctx?.root : ctx?.[Context.root];

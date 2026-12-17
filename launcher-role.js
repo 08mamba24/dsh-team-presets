@@ -204,7 +204,7 @@ export async function apply(ctx, raw) {
           return next();
         });
       }
-      agent.ctx.tools.restrict({ allow: mask });
+      adapter.restrictRoleTools(agent.ctx, mask);
       agent.ctx.tools.guard(exec => {
         if (exec.agent !== agent) return;
         try {
