@@ -82,7 +82,7 @@ export async function probeInterfaces({ modules, plugin, sourceHead = 'working-t
       const catalog = roleToolCatalog(fixture, agent);
       assert.ok(catalog.some(tool => tool.name === 'read'), 'Real native work tool was absent from role catalog');
       assert.ok(!catalog.some(tool => tool.name === 'run_code'), 'PTC transport cannot become a delegated work capability');
-      if (report.hostVersion === '0.3.0-rc.3') {
+      if (['0.3.0-rc.3', '0.3.0-rc.4'].includes(report.hostVersion)) {
         // Mount the official root plugin. Constructing NativeToolRegistry alone
         // does not apply the Host's optional name filter.
         const { createScope } = loaded.get('dsh-scope');

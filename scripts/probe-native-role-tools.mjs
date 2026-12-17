@@ -142,7 +142,7 @@ export async function probeNativeRoleTools({ runtime, plugin, workspace }) {
     const reader = await child('reviewer', ['read']);
     assert.deepEqual(native.declarations(ctx.tools, writer).map(row => row.name).sort(), ['read', 'write']);
     assert.deepEqual(native.declarations(ctx.tools, reader).map(row => row.name), ['read']);
-    if (hostBinding?.adapter.version === '0.3.0-rc.3') {
+    if (['0.3.0-rc.3', '0.3.0-rc.4'].includes(hostBinding?.adapter.version)) {
       let localCalls = 0;
       const remove = reader.ctx.tools.register(defineTool({
         name: 'late_local_probe', description: 'An unselected tool contributed directly to this agent.',
