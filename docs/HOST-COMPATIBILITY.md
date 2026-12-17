@@ -12,6 +12,23 @@ The official release feed is [deepseek-ai/deepseek-harness releases](https://git
 | 0.3.0-rc.1 / macOS arm64 | `a026d0973f8b6c10791ea3172414e97edfaeae12809012ef0a9cf0df7849c2ff` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
 | 0.3.0-rc.1 / Windows x64 | `a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
 
+## Harness 0.3.0-rc.3 interface checks
+
+The published Team `v0.6.0-rc.2` fails `role-tool-catalog` with `UNSUPPORTED_HOST_API_VERSION` on
+Harness `0.3.0-rc.3`. See the [npm probe](https://github.com/08mamba24/dsh-team-presets/actions/runs/49760646256).
+The source adapter recognizes this exact API version and reads tools from the selected native root.
+An empty `allow` list offers no native tools. A populated list limits the tools visible in its scope.
+A PTC root exposes only `run_code` to the model. See the
+[Host's native name filter](https://github.com/deepseek-ai/deepseek-harness/blob/181d6850adc0aee018af2e4d66def7f42f23e3be/packages/core/tool-registry-native/src/index.ts).
+
+The npm probe mounts the official root in sibling scopes with `[]`, `["read"]`, and `["write"]`.
+It captures a `write` capability, unloads that root, and replaces it with a read-only root in the same
+scope. The captured write loses authority and the sibling read stays available. These checks run
+inside `role-tool-catalog` alongside `plugin-entries` and `native-member-list`.
+
+Desktop installation follows the reviewed Host matrix above. Track rc.3 Desktop and migration
+acceptance in [issue #21](https://github.com/08mamba24/dsh-team-presets/issues/21).
+
 ## Harness 0.3.0-rc.2 interface checks
 
 Team `v0.6.0-rc.2` targets Harness `0.3.0-rc.1`. Its role tool catalog rejects Harness

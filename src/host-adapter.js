@@ -4,6 +4,7 @@ const bindings = new WeakMap();
 const roots = new WeakMap();
 const adapters = new Set();
 const loadedAdapters = new WeakMap();
+const FILTERED_NATIVE_API = '0.3.0-rc.3';
 const original = Symbol.for('cordis.original');
 const identity = value => value?.[original] ?? value;
 
@@ -68,7 +69,7 @@ export async function loadHostAdapter({ version, load }) {
 
 function registryVersion(version) {
   if (version === '0.2.2-rc.2' || version === '0.2.2-rc.5') return false;
-  if (version === '0.3.0-rc.1' || version === '0.3.0-rc.2') return true;
+  if (version === '0.3.0-rc.1' || version === '0.3.0-rc.2' || version === FILTERED_NATIVE_API) return true;
   fail('UNSUPPORTED_HOST_API_VERSION');
 }
 
@@ -84,7 +85,6 @@ export function createHostAdapter({ version, Context, scopeApi, ToolStep, Native
       || typeof NativeToolRegistry !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
   };
   function view(ctx) {
-    requireRegistry();
     const tools = identity(ctx.tools);
     let state = views.get(ctx);
     if (state) {
@@ -109,8 +109,15 @@ export function createHostAdapter({ version, Context, scopeApi, ToolStep, Native
   }
   function available(ctx, scope) {
     if (typeof ctx.tools?.getAll !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
-    // An inspection registry must not take over an unloaded selected root.
-    ctx.tools.getAll(scope);
+    // Read the selected root first so an unloaded root still fails closed.
+    const entries = ctx.tools.getAll(scope);
+    requireRegistry();
+    if (version === FILTERED_NATIVE_API) {
+      // rc.3 applies native "allow" at the root, after scoped registration.
+      // Only PTC needs the separate catalog. Its sole entry is reserved by the Host.
+      const ptc = entries.length === 1 && entries[0].name === 'run_code';
+      if (!ptc) return ctx.tools;
+    }
     return view(ctx);
   }
   const adapter = {

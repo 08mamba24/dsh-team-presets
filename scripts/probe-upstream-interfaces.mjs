@@ -62,6 +62,9 @@ export async function probeInterfaces({ modules, plugin, sourceHead = 'working-t
   report.stage = 'product';
   await check('role-tool-catalog', async () => {
     const { defineTool } = loaded.get('dsh-tools');
+    const fixtureTool = name => defineTool({ name, description: 'Isolated catalog fixture',
+      parameters: {}, output: { schema: { type: 'string' }, render: () => [] },
+      execute: async () => 'fixture' });
     let dispose;
     try {
       let hasAdapter = true;
@@ -73,14 +76,60 @@ export async function probeInterfaces({ modules, plugin, sourceHead = 'working-t
           load: specifier => import(pathToFileURL(require.resolve(specifier)).href) });
         bindHostContext(fixture, adapter);
       }
-      dispose = fixture.tools.register(defineTool({ name: 'read', description: 'Isolated read fixture',
-        parameters: {}, output: { schema: { type: 'string' }, render: () => [] },
-        execute: async () => 'fixture' }));
-      const { roleToolCatalog } = await product('src/role-tools.js');
+      dispose = fixture.tools.register(fixtureTool('read'));
+      const { roleToolCatalog, captureRoleToolAuthority } = await product('src/role-tools.js');
       const agent = { id: 'npm-probe-root', ctx: fixture, session: { id: 'npm-probe-root' } };
       const catalog = roleToolCatalog(fixture, agent);
       assert.ok(catalog.some(tool => tool.name === 'read'), 'Real native work tool was absent from role catalog');
       assert.ok(!catalog.some(tool => tool.name === 'run_code'), 'PTC transport cannot become a delegated work capability');
+      if (report.hostVersion === '0.3.0-rc.3') {
+        // Mount the official root plugin. Constructing NativeToolRegistry alone
+        // does not apply the Host's optional name filter.
+        const { createScope } = loaded.get('dsh-scope');
+        const native = loaded.get('dsh-tool-registry-native');
+        const views = [];
+        try {
+          for (const allow of [[], ['read'], ['write']]) {
+            const id = 'npm-filtered-' + (allow[0] ?? 'empty');
+            const viewer = { id, session: { id } };
+            const scope = createScope(fixture, viewer);
+            const view = { viewer, scope, allow };
+            views.push(view);
+            viewer.ctx = scope.ctx;
+            view.rootPlugin = scope.ctx.plugin(native, { allow });
+            await view.rootPlugin;
+            scope.ctx.tools.register(fixtureTool('write'));
+          }
+          for (const { viewer, allow } of views) {
+            assert.deepEqual(fixture.tools.getAll(viewer).map(tool => tool.name), allow);
+            const offered = roleToolCatalog(fixture, viewer).map(tool => tool.name);
+            for (const name of ['read', 'write']) {
+              assert.equal(offered.includes(name), allow.includes(name), 'Role catalog must respect native allow');
+              const capture = () => captureRoleToolAuthority(fixture, viewer, [[name]]);
+              if (allow.includes(name)) capture().assertAvailable();
+              else assert.throws(capture, { code: 'TEAM_TOOL_UNAVAILABLE' });
+            }
+          }
+
+          const [, readView, writeView] = views;
+          const { viewer, scope } = writeView;
+          const authority = captureRoleToolAuthority(fixture, viewer, [['write']]);
+          const exec = { agent: viewer, name: 'write', definition: fixture.tools.get('write', viewer) };
+          assert.equal(authority.allows(exec), true, 'The selected root must initially authorize the captured write');
+          const sibling = captureRoleToolAuthority(fixture, readView.viewer, [['read']]);
+          await writeView.rootPlugin.dispose();
+          assert.throws(() => authority.assertAvailable(), { code: 'TOOL_REGISTRY_UNAVAILABLE' });
+          await scope.ctx.plugin(native, { allow: ['read'] });
+          assert.deepEqual(fixture.tools.getAll(viewer).map(tool => tool.name), ['read']);
+          assert.equal(fixture.tools.get('write', viewer), undefined);
+          assert.throws(() => authority.assertAvailable(), { code: 'TEAM_TOOL_UNAVAILABLE' });
+          assert.equal(authority.allows(exec), false, 'The old write definition must not regain authority');
+          captureRoleToolAuthority(fixture, viewer, [['read']]).assertAvailable();
+          sibling.assertAvailable();
+        } finally {
+          for (const { scope } of views.reverse()) await scope.dispose();
+        }
+      }
     } finally { dispose?.(); }
   });
   await check('native-member-list', async () => {
