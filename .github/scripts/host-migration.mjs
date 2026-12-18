@@ -14,7 +14,7 @@ import { migrationAssertions, migrationRecord } from '../../scripts/native-migra
 const OLD = '0.2.2-rc.5';
 // Desktop Hosts that restore what the reviewed rc.5 Host persisted. Each needs
 // its own archive admission, and the in-Host harness lists the same versions.
-export const MIGRATION_TARGETS = Object.freeze(['0.3.0-rc.1', '0.3.0-rc.3']);
+export const MIGRATION_TARGETS = Object.freeze(['0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']);
 const isTarget = version => MIGRATION_TARGETS.includes(version);
 export const MIGRATION_SCENARIOS = ['rc6-changed', 'rc6-unchanged', 'rc7-multi-role'];
 const rc6 = '2cf65d1b843ead3b5fc051df2f1b6f8027022c4ecabb1d9d0375173cfd47f03d';

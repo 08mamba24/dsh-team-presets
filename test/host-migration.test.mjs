@@ -18,7 +18,7 @@ const scratch = async t => {
   return dir;
 };
 
-const UPGRADES = ['0.3.0-rc.1', '0.3.0-rc.3'];
+const UPGRADES = ['0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4'];
 
 function fixture(target, version = UPGRADES[0]) {
   const archives = REVIEWED_HOSTS[target === 'mac-arm64' ? 'darwin' : 'win32'];
