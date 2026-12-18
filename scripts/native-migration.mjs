@@ -10,7 +10,7 @@ import { assertHostExecutable, hostVersionForArchive } from '../src/host-support
 
 // Keep `upgrade` equal to MIGRATION_TARGETS in the supervisor; a test compares both.
 export const MIGRATION_HOSTS = Object.freeze({ seed: Object.freeze(['0.2.2-rc.5']),
-  upgrade: Object.freeze(['0.3.0-rc.1', '0.3.0-rc.3']) });
+  upgrade: Object.freeze(['0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']) });
 const roles = 'rc7-multi-role';
 
 export async function verifyRetiredTurn({ ctx, root, childId, text, signal, timeoutMs, ownSessionEvents, pollReplacement }) {
