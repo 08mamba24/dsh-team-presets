@@ -11,7 +11,8 @@ export const BASELINE = { version: '0.2.2-rc.5', commit: '9c2670d3bce5275e0d1610
 // Source-review attestations complement, rather than replace, archive admission.
 // Extend only in the reviewed support-update PR.
 export const REVIEWED_SOURCE_COMMITS = { [BASELINE.version]: BASELINE.commit,
-  '0.3.0-rc.1': 'bb6cdc38265d7e445b9ae6e18ff025cc918a9b87' };
+  '0.3.0-rc.1': 'bb6cdc38265d7e445b9ae6e18ff025cc918a9b87',
+  '0.3.0-rc.4': '22a53e17f6b4c38096bfa655da76c46f2f9887b3' };
 export const TARGETS = ['mac-arm64', 'win-x64'];
 // Original reviewed distributions are separate regression controls.
 export const REVIEWED_INSTALLERS = {

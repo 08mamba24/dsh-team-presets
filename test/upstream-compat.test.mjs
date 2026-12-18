@@ -342,7 +342,7 @@ test('an old tag move is still observed after Desktop feeds advance; its atteste
   assert.equal(old[0].commit, 'c'.repeat(40));
 });
 
-test('rc.1 and rc.3 admit only their feed-verified, platform-specific app archives', async () => {
+test('rc.1, rc.3 and rc.4 admit only their feed-verified, platform-specific app archives', async () => {
   const { hostVersionForArchive } = await import('../src/host-support.js');
   const { readFile } = await import('node:fs/promises');
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -351,6 +351,8 @@ test('rc.1 and rc.3 admit only their feed-verified, platform-specific app archiv
       'a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1'],
     ['0.3.0-rc.3', '845de931bcd2376a3c0bd1116bedecddaefdb1803a9bce6f0cc632647b549640',
       'ce00d0e1460985f56dabd61379c3997f2399947754c09be13dfbbf2548153917'],
+    ['0.3.0-rc.4', 'bc349f7148dc57bac364650196fb4d1a117bffa0eba4f0df2288e17bf28560e4',
+      '715c9f5238f0a22f374506f3c529efb6f5085119703e8a7acc47e1982f58f80e'],
   ];
   for (const [version, mac, win] of hosts) {
     for (const [target, good, other] of [['darwin', mac, win], ['win32', win, mac]]) {
@@ -360,7 +362,7 @@ test('rc.1 and rc.3 admit only their feed-verified, platform-specific app archiv
       assert.equal(hostVersionForArchive(mutated, target), undefined);
     }
   }
-  assert.deepEqual(manifest.engines.dsh.split(' || '), ['0.2.2-rc.2', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3']);
+  assert.deepEqual(manifest.engines.dsh.split(' || '), ['0.2.2-rc.2', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']);
 });
 
 test('registry and session binding changes are visible to upstream comparison', () => {

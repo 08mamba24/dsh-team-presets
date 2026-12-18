@@ -13,6 +13,23 @@ The official release feed is [deepseek-ai/deepseek-harness releases](https://git
 | 0.3.0-rc.1 / Windows x64 | `a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1` | Team 0.6.0-rc.2 targets this official archive. See [acceptance scope](ACCEPTANCE.md) for package verification. |
 | 0.3.0-rc.3 / macOS arm64 | `845de931bcd2376a3c0bd1116bedecddaefdb1803a9bce6f0cc632647b549640` | Team 0.6.0-rc.3 candidate. [Official archive observation](https://github.com/08mamba24/dsh-team-presets/actions/runs/49996948443/job/154114225178). |
 | 0.3.0-rc.3 / Windows x64 | `ce00d0e1460985f56dabd61379c3997f2399947754c09be13dfbbf2548153917` | Team 0.6.0-rc.3 candidate. [Official archive observation](https://github.com/08mamba24/dsh-team-presets/actions/runs/49996948443/job/154120141358). |
+| 0.3.0-rc.4 / macOS arm64 | `bc349f7148dc57bac364650196fb4d1a117bffa0eba4f0df2288e17bf28560e4` | Team 0.6.0-rc.4 installation candidate; isolated installation and migration pending. [Official archive observation](https://github.com/08mamba24/dsh-team-presets/actions/runs/50154277508). |
+| 0.3.0-rc.4 / Windows x64 | `715c9f5238f0a22f374506f3c529efb6f5085119703e8a7acc47e1982f58f80e` | Team 0.6.0-rc.4 installation candidate; isolated installation and migration pending. [Official archive observation](https://github.com/08mamba24/dsh-team-presets/actions/runs/50154277508). |
+
+## Harness 0.3.0-rc.4 installation candidate
+
+The candidate extends the already reviewed RC4 native API adapter with the exact two official
+archives above and an exact `engines.dsh` entry. The official RC4 tag resolves to
+`22a53e17f6b4c38096bfa655da76c46f2f9887b3`. Compared with the reviewed RC3 tag
+`181d6850adc0aee018af2e4d66def7f42f23e3be`, all 153 relevant TypeScript source files are unchanged;
+the other 22 relevant files are package manifests containing only the RC3-to-RC4 version replacement.
+Complete Git trees and both versions of every changed manifest were checked.
+
+The official updater's installer SHA512 values and extracted app.asar SHA256 values were recorded by
+the two platform observations linked above. The candidate does not admit another archive, an RC2
+Desktop installation or the next unknown version. Its isolation checks must bind installation,
+activation, native execution, removal and cross-version migration to the same packed candidate.
+Source and npm checks alone are not Desktop acceptance. This candidate has not been published.
 
 ## Harness 0.3.0-rc.3 interface checks
 
