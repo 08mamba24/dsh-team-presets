@@ -31,7 +31,7 @@ test('reviewed registry APIs keep separate adapters and read the live model poli
     ['@deepseek-ai/dsh-tools/pipeline', {}],
   ]);
   const load = name => modules.get(name);
-  const versions = ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3'];
+  const versions = ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4'];
   const adapters = new Set();
   for (const version of versions) {
     const adapter = await loadHostAdapter({ version, load });
@@ -52,7 +52,7 @@ test('reviewed registry APIs keep separate adapters and read the live model poli
 
 test('unrecognized Host API versions fail before loading any Host modules', async () => {
   const load = () => assert.fail('unexpected Host module load');
-  for (const version of ['0.3.0-rc.4', '0.3.0-rc.30', '0.3.0', 'v0.3.0-rc.3', '0.3.0-rc.3 ']) {
+  for (const version of ['0.3.0-rc.5', '0.3.0-rc.40', '0.3.0', 'v0.3.0-rc.4', '0.3.0-rc.4 ']) {
     await assert.rejects(loadHostAdapter({ version, load }), { code: 'UNSUPPORTED_HOST_API_VERSION' });
   }
 });
@@ -65,7 +65,7 @@ const [read, write, launcher] = team;
 const runCode = tool('run_code');
 
 /**
- * The rc.3 Host reduced to the two answers an adapter read can take. `root`
+ * The filtered native Host reduced to the two answers an adapter read can take. `root`
  * answers `ctx.tools.get/getAll` for a scope: the native root that scope
  * selects, its `allow` list already applied. `catalog` is what the adapter's
  * own registry of scoped registrations lists. The real Host's scope chain,
@@ -92,28 +92,30 @@ function offered({ adapter, ctx }, scope) {
   };
 }
 
-test('rc.3 offers only what the selected root lists for each scope', () => {
-  const chat = {}, agent = {}, other = {};
-  // Sibling scopes keep their own lists: an empty one offers nothing, a subset leaves out the rest.
-  const roots = new Map([[chat, []], [agent, [read, launcher]], [other, [write]]]);
-  const host = plugin('0.3.0-rc.3', scope => roots.get(scope));
-  assert.deepEqual(offered(host, chat), { all: [], get: [] });
-  assert.deepEqual(offered(host, agent), { all: ['read', 'launcher'], get: ['read', 'launcher'] });
-  assert.deepEqual(offered(host, other), { all: ['write'], get: ['write'] });
-});
+for (const version of ['0.3.0-rc.3', '0.3.0-rc.4']) {
+  test(version + ' offers only what the selected root lists for each scope', () => {
+    const chat = {}, agent = {}, other = {};
+    // Sibling scopes keep their own lists: an empty one offers nothing, a subset leaves out the rest.
+    const roots = new Map([[chat, []], [agent, [read, launcher]], [other, [write]]]);
+    const host = plugin(version, scope => roots.get(scope));
+    assert.deepEqual(offered(host, chat), { all: [], get: [] });
+    assert.deepEqual(offered(host, agent), { all: ['read', 'launcher'], get: ['read', 'launcher'] });
+    assert.deepEqual(offered(host, other), { all: ['write'], get: ['write'] });
+  });
 
-test('rc.3 keeps its catalog only where the scope selects the PTC root', () => {
-  const model = {}, neighbour = {};
-  const roots = new Map([[model, [runCode]], [neighbour, [read]]]);
-  const host = plugin('0.3.0-rc.3', scope => roots.get(scope));
-  // The model's program entry leaves every Team tool readable …
-  assert.deepEqual(offered(host, model), { all: TEAM, get: TEAM });
-  // … and does not widen what a neighbouring scope's filtered root offers.
-  assert.deepEqual(offered(host, neighbour), { all: ['read'], get: ['read'] });
-});
+  test(version + ' keeps its catalog only where the scope selects the PTC root', () => {
+    const model = {}, neighbour = {};
+    const roots = new Map([[model, [runCode]], [neighbour, [read]]]);
+    const host = plugin(version, scope => roots.get(scope));
+    // The model's program entry leaves every Team tool readable …
+    assert.deepEqual(offered(host, model), { all: TEAM, get: TEAM });
+    // … and does not widen what a neighbouring scope's filtered root offers.
+    assert.deepEqual(offered(host, neighbour), { all: ['read'], get: ['read'] });
+  });
+}
 
-test('an rc.3 root without a list reads the same catalog as rc.1 and rc.2', () => {
-  for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']) {
+test('a native root without an allow list offers the full catalog', () => {
+  for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']) {
     assert.deepEqual(offered(plugin(version, () => team), {}), { all: TEAM, get: TEAM }, version);
   }
 });

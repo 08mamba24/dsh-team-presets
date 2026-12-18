@@ -4,7 +4,7 @@ const bindings = new WeakMap();
 const roots = new WeakMap();
 const adapters = new Set();
 const loadedAdapters = new WeakMap();
-const FILTERED_NATIVE_API = '0.3.0-rc.3';
+const FILTERED_NATIVE_APIS = new Set(['0.3.0-rc.3', '0.3.0-rc.4']);
 const original = Symbol.for('cordis.original');
 const identity = value => value?.[original] ?? value;
 
@@ -56,7 +56,7 @@ export async function loadHostAdapter({ version, load }) {
   const [{ Context }, scopeApi, pipeline, nativeRoot] = await Promise.all([
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-scope'),
     registry ? load('@deepseek-ai/dsh-tools/pipeline') : undefined,
-    version === FILTERED_NATIVE_API ? load('@deepseek-ai/dsh-tool-registry-native') : undefined,
+    FILTERED_NATIVE_APIS.has(version) ? load('@deepseek-ai/dsh-tool-registry-native') : undefined,
   ]);
   if ((typeof Context !== 'object' || Context === null) && typeof Context !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
   let loaded = loadedAdapters.get(Context);
@@ -71,7 +71,7 @@ export async function loadHostAdapter({ version, load }) {
 
 function registryVersion(version) {
   if (version === '0.2.2-rc.2' || version === '0.2.2-rc.5') return false;
-  if (version === '0.3.0-rc.1' || version === '0.3.0-rc.2' || version === FILTERED_NATIVE_API) return true;
+  if (version === '0.3.0-rc.1' || version === '0.3.0-rc.2' || FILTERED_NATIVE_APIS.has(version)) return true;
   fail('UNSUPPORTED_HOST_API_VERSION');
 }
 
@@ -114,8 +114,8 @@ export function createHostAdapter({ version, Context, scopeApi, nativeRoot, Tool
     // Read the selected root first so an unloaded root still fails closed.
     const entries = ctx.tools.getAll(scope);
     requireRegistry();
-    if (version === FILTERED_NATIVE_API) {
-      // rc.3 applies native "allow" at the root, after scoped registration.
+    if (FILTERED_NATIVE_APIS.has(version)) {
+      // These Hosts apply native "allow" at the root, after scoped registration.
       // Only PTC needs the separate catalog. Its sole entry is reserved by the Host.
       const ptc = entries.length === 1 && entries[0].name === 'run_code';
       if (!ptc) return ctx.tools;
@@ -126,8 +126,8 @@ export function createHostAdapter({ version, Context, scopeApi, nativeRoot, Tool
     version, registry,
     restrictRoleTools(ctx, allow) {
       ctx.tools.restrict({ allow });
-      if (version === FILTERED_NATIVE_API) {
-        // The inherited mask exempts agent-local registrations. The RC3
+      if (FILTERED_NATIVE_APIS.has(version)) {
+        // The inherited mask exempts agent-local registrations. The
         // native root also filters tools added directly to this Team member.
         if (typeof nativeRoot?.apply !== 'function') fail('HOST_CONTRACT_UNAVAILABLE');
         nativeRoot.apply(ctx, { allow });
